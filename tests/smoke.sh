@@ -1,0 +1,166 @@
+#!/usr/bin/env bash
+# Smoke test for jjpatch. Requires `jj`, `git`, and a built jjpatch binary.
+set -euo pipefail
+
+JJPATCH="${JJPATCH:-$(cd "$(dirname "$0")/.." && pwd)/target/debug/jjpatch}"
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+export JJPATCH_CACHE="$WORK/cache"
+export JJ_CONFIG="$WORK/jjconfig.toml"
+printf 'user.name = "jjpatch test"\nuser.email = "test@example.com"\n' > "$JJ_CONFIG"
+
+fail() { echo "FAIL: $*" >&2; exit 1; }
+check() { [ "$1" = "$2" ] || fail "$3: expected [$2], got [$1]"; }
+new_repo() {
+  local dir="$1"
+  mkdir -p "$dir"
+  cd "$dir"
+  jj git init --quiet
+  jj config set --repo user.name test >/dev/null 2>&1 || true
+  jj config set --repo user.email test@example.com >/dev/null 2>&1 || true
+}
+
+# ---------------------------------------------------------------------------
+# A. apply / pop / re-apply (with VENDOR cache, EXEC, PATCH)
+# ---------------------------------------------------------------------------
+mkdir -p "$WORK/upstream"
+git -C "$WORK/upstream" init -q
+git -C "$WORK/upstream" config user.name test
+git -C "$WORK/upstream" config user.email test@example.com
+printf 'alpha\n' > "$WORK/upstream/a.txt"
+printf 'old\n' > "$WORK/upstream/patchme.txt"
+git -C "$WORK/upstream" add .
+git -C "$WORK/upstream" commit -qm upstream
+UP=$(git -C "$WORK/upstream" rev-parse HEAD)
+
+new_repo "$WORK/root"
+printf 'root\n' > README.md
+mkdir -p patches/foo
+cat > patches/foo/series <<EOF
+# test series
+[VENDOR] third/foo $WORK/upstream@$UP
+[EXEC] printf 'exec\\n' >> third/foo/a.txt
+[PATCH] 0001-change.patch
+EOF
+cat > patches/foo/0001-change.patch <<'EOF'
+--- a/third/foo/patchme.txt
++++ b/third/foo/patchme.txt
+@@ -1 +1 @@
+-old
++new
+EOF
+jj commit --quiet -m base
+
+"$JJPATCH" apply --series patches/foo/series >/dev/null
+check "$(cat third/foo/patchme.txt)" "new" "apply patch"
+check "$(cat third/foo/a.txt)" $'alpha\nexec' "apply exec"
+check "$(jj log --no-graph -r @ -T 'description.first_line()')" "[PATCH] 0001-change.patch" "apply marker"
+
+printf 'newer\n' > third/foo/patchme.txt
+"$JJPATCH" pop --series patches/foo/series >/dev/null
+check "$(grep -c '^\[PATCH\]' patches/foo/series)" "1" "series patched directive"
+check "$(grep -c '^# test series$' patches/foo/series)" "1" "series comment preserved"
+grep -q '^+newer$' patches/foo/0001-change.patch || fail "pop did not update patch from working copy"
+[ ! -e third/foo/patchme.txt ] || fail "pop should restore base tree"
+[ "$(jj log --no-graph -r 'description(substring:"[VENDOR]")' -T 'change_id' 2>/dev/null | wc -l | tr -d ' ')" = "0" ] || fail "hidden VENDOR commit should not be visible"
+jj commit --quiet -m 'update patches'
+
+"$JJPATCH" apply --series patches/foo/series >/dev/null
+check "$(cat third/foo/patchme.txt)" "newer" "re-apply after pop"
+
+# cache works after upstream disappears (same path key, normalized)
+rm -rf "$WORK/upstream"
+new_repo "$WORK/cache_root"
+printf 'root\n' > README.md
+mkdir -p patches/foo
+printf '[VENDOR] third/foo %s@%s\n' "$WORK/upstream" "$UP" > patches/foo/series
+jj commit --quiet -m base
+"$JJPATCH" apply --series patches/foo/series >/dev/null
+check "$(cat third/foo/a.txt)" "alpha" "vendor cache offline"
+
+# ---------------------------------------------------------------------------
+# B. eval creates marker commit and inserts after @ when needed
+# ---------------------------------------------------------------------------
+new_repo "$WORK/eval_root"
+printf 'base\n' > f
+jj commit --quiet -m base
+"$JJPATCH" eval '[EXEC] echo eval > eval.txt' >/dev/null
+check "$(jj log --no-graph -r @ -T 'description.first_line()')" "[EXEC] echo eval > eval.txt" "eval marker"
+check "$(cat eval.txt)" "eval" "eval file"
+
+new_repo "$WORK/insert_root"
+printf 'base\n' > f
+jj commit --quiet -m base
+printf 'a\n' > a
+jj commit --quiet -m A
+printf 'b\n' > b
+jj commit --quiet -m B
+A_REV=$(jj log --no-graph -r 'description(substring:"A")' -T 'change_id')
+jj edit "$A_REV" >/dev/null 2>&1
+"$JJPATCH" eval '[EXEC] echo inserted > inserted.txt' >/dev/null
+INSERTED=$(jj log --no-graph -r 'description(substring:"[EXEC]")' -T 'commit_id')
+PARENT_OF_B=$(jj log --no-graph -r 'parents(description(substring:"B"))' -T 'commit_id')
+check "$PARENT_OF_B" "$INSERTED" "eval insert-after placement"
+
+# ---------------------------------------------------------------------------
+# C. conflicting patch fails and rolls back
+# ---------------------------------------------------------------------------
+# recreate upstreams (the earlier upstream was deleted for the cache test)
+rm -rf "$WORK/upstream" "$WORK/upstream2"
+mkdir -p "$WORK/upstream"
+git -C "$WORK/upstream" init -q
+git -C "$WORK/upstream" config user.name test
+git -C "$WORK/upstream" config user.email test@example.com
+printf 'alpha\n' > "$WORK/upstream/a.txt"
+printf 'old\n' > "$WORK/upstream/patchme.txt"
+git -C "$WORK/upstream" add .
+git -C "$WORK/upstream" commit -qm upstream
+UP=$(git -C "$WORK/upstream" rev-parse HEAD)
+mkdir -p "$WORK/upstream2"
+cp -r "$WORK/upstream/." "$WORK/upstream2/"
+cd "$WORK/upstream2"
+printf 'conflict\n' > patchme.txt
+git commit -qam conflict
+UP2=$(git -C "$WORK/upstream2" rev-parse HEAD)
+
+new_repo "$WORK/conflict_root"
+printf 'root\n' > README.md
+mkdir -p patches/foo
+printf -- '--- a/third/foo/patchme.txt\n+++ b/third/foo/patchme.txt\n@@ -1 +1 @@\n-old\n+new\n' > patches/foo/0001-change.patch
+printf '[VENDOR] third/foo %s@%s\n[PATCH] 0001-change.patch\n' "$WORK/upstream2" "$UP2" > patches/foo/series
+jj commit --quiet -m base
+BEFORE=$(jj log --no-graph -r @ -T 'commit_id')
+if "$JJPATCH" apply --series patches/foo/series >/dev/null 2>"$WORK/conflict.err"; then
+  fail "conflicting patch should fail"
+fi
+grep -q 'patch does not apply cleanly' "$WORK/conflict.err" || fail "conflict stderr missing: $(cat "$WORK/conflict.err")"
+check "$(jj log --no-graph -r @ -T 'commit_id')" "$BEFORE" "conflict rollback working copy"
+[ ! -e third/foo/patchme.txt ] || fail "conflict rollback should remove vendored tree"
+
+# ---------------------------------------------------------------------------
+# D. EXEC failure rolls back
+# ---------------------------------------------------------------------------
+new_repo "$WORK/fail_root"
+printf 'root\n' > README.md
+mkdir -p patches/foo
+printf '[EXEC] false\n' > patches/foo/series
+jj commit --quiet -m base
+BEFORE=$(jj log --no-graph -r @ -T 'commit_id')
+if "$JJPATCH" apply --series patches/foo/series >/dev/null 2>"$WORK/exec.err"; then
+  fail "failing exec should fail"
+fi
+grep -qi 'EXEC command failed' "$WORK/exec.err" || fail "exec stderr missing"
+check "$(jj log --no-graph -r @ -T 'commit_id')" "$BEFORE" "exec rollback"
+
+# ---------------------------------------------------------------------------
+# E. vendor / exec convenience commands create marker commits
+# ---------------------------------------------------------------------------
+new_repo "$WORK/alias_root"
+printf 'root\n' > README.md
+jj commit --quiet -m base
+"$JJPATCH" vendor third/foo "$WORK/upstream@$UP" >/dev/null
+check "$(jj log --no-graph -r @ -T 'description.first_line()')" "[VENDOR] third/foo $WORK/upstream@$UP" "vendor alias marker"
+"$JJPATCH" exec 'echo alias > alias.txt' >/dev/null
+check "$(cat alias.txt)" "alias" "exec alias file"
+
+echo "smoke tests passed"
