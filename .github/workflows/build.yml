@@ -68,9 +68,28 @@ jobs:
       actions: read
       contents: write
     steps:
+      - uses: actions/checkout@v7
+
       - uses: actions/download-artifact@v8
         with:
           path: release-assets
+
+      - name: Extract changelog for release
+        shell: bash
+        run: |
+          python3 - "$GITHUB_REF_NAME" <<'PY' > release-body.md
+          import sys
+          tag = sys.argv[1]
+          version = tag[1:] if tag.startswith("v") else tag
+          text = open("CHANGELOG.md", encoding="utf-8").read()
+          marker = f"## {version}"
+          start = text.find(marker)
+          if start == -1:
+              print(f"Release {tag}")
+          else:
+              nxt = text.find("\n## ", start + len(marker))
+              print(text[start:nxt if nxt != -1 else None].strip())
+          PY
 
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v3
@@ -79,6 +98,6 @@ jobs:
             release-assets/jjpatch-linux-x64/jjpatch-linux-x64.tar.gz
             release-assets/jjpatch-windows-x64/jjpatch-windows-x64.zip
             release-assets/jjpatch-macos-arm64/jjpatch-macos-arm64.tar.gz
+          body_path: release-body.md
           fail_on_unmatched_files: true
           overwrite_files: true
-          generate_release_notes: true
