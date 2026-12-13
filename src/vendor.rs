@@ -352,7 +352,7 @@ fn remove_path(path: &Path) -> Result<()> {
     }
 }
 
-pub fn vendor_into(root: &Path, dir: &str, repo: &str, rev: Option<&str>) -> Result<()> {
+pub fn vendor_into(root: &Path, dir: &str, repo: &str, rev: Option<&str>) -> Result<String> {
     let target = safe_join(root, dir)?;
     if target == root {
         return Err("VENDOR target cannot be the repository root".to_string());
@@ -468,5 +468,5 @@ pub fn vendor_into(root: &Path, dir: &str, repo: &str, rev: Option<&str>) -> Res
     // Disarm cleanup: staging was renamed away.
     std::mem::forget(_staging_guard);
     println!("vendor {dir} <- {repo_norm}@{resolved_hex}");
-    Ok(())
+    Ok(resolved_hex)
 }

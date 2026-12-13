@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.2.2
+
+### Changed
+
+- `[VENDOR]` without a revision resolves the current HEAD, prints a warning,
+  and pins the resolved commit in the directive recorded in the commit
+  description (and thus in the series written by `pop`).
+- `@` is now always treated as the working-copy commit; `apply`/`eval` build
+  the pipeline with temporary working commits and then rebase the original
+  `@` (content and change id preserved) onto the pipeline tip, so the pipeline
+  chain ends at `@-`. On `pop`, the existing `@` is reset onto the base tree
+  and the popped patch/series result is snapshotted into `@` for the user.
+- Default series location is `patches/series`; `pop` creates/overwrites the
+  series file from the popped chain without reading the previous series.
+- `apply` rejects a working copy whose parent is already a pipeline commit.
+
+
 ## 0.2.1
 
 ### Added

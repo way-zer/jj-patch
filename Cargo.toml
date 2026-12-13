@@ -1,6 +1,6 @@
 [package]
 name = "jjpatch"
-version = "0.2.1"
+version = "0.2.2"
 description = "A patch/vendor pipeline on top of Jujutsu (jj)"
 repository = "https://github.com/way-zer/jj-patch"
 edition = "2021"

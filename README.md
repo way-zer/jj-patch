@@ -50,13 +50,13 @@ jjpatch exec <shell command...>
 ```
 
 `eval` parses and executes a single series directive and creates a jj commit
-whose description is that directive line, just like one step of `apply`. If
-`@` is an ordinary empty working-copy commit it is reused; otherwise a new
-empty commit is inserted after `@` and existing children of `@` are rebased
-onto the new commit (the same semantics as `jj new --insert-after @`). It
-accepts `[VENDOR] ...`, `[EXEC] ...`, and `[PATCH] ...`; for `[PATCH]` the
-path is resolved relative to the repository root. On failure it rolls back to
-the pre-operation repository view. This supports workflows like:
+whose description is that directive line, just like one step of `apply`. The
+existing working-copy commit `@` is preserved: a temporary working commit is
+used to build the directive commit on top of `@-`, then `@` (same change id,
+including its current changes) is rebased onto it. It accepts `[VENDOR] ...`,
+`[EXEC] ...`, and `[PATCH] ...`; for `[PATCH]` the path is resolved relative
+to the repository root. On failure it rolls back to the pre-operation
+repository view. This supports workflows like:
 
 ```sh
 jjpatch apply --series patches/foo/series
@@ -68,7 +68,7 @@ jjpatch eval '[VENDOR] third/foo /path/to/repo@<rev>'
 `vendor` and `exec` are convenience forms equivalent to `eval '[VENDOR] ...'`
 and `eval '[EXEC] ...'`. All single-step commands exit non-zero on error.
 
-`--series` defaults to `<repo>/series`, or a unique `<repo>/patches/*/series`.
+`--series` defaults to `<repo>/patches/series`.
 
 Configuration is loaded from the same locations jj uses: `JJ_CONFIG` when set,
 otherwise `~/.jjconfig.toml`, `$XDG_CONFIG_HOME/jj/config.toml` (or
@@ -84,7 +84,8 @@ repository and workspace config layers.
 4. For each series directive it creates/applies one temporary jj commit with
    the directive as its description:
    `[VENDOR] ...`, `[EXEC] ...`, or `[PATCH] ...`.
-5. Leaves `@` as the final pipeline commit.
+5. Leaves `@` as a fresh empty working-copy commit above the final pipeline
+   commit, so the pipeline ends at `@-`.
 
 Each apply creates new jj changes (change ids are not preserved across
 apply/pop). There is no shared state outside jj, so multiple workspaces can
@@ -118,14 +119,17 @@ this workspace.
 
 1. Snapshots the working copy (so edits to the final `[PATCH]` commit are
    captured).
-2. Walks the marker chain ending at `@` back to the base commit.
+2. Walks the marker chain ending at `@-` back to the base commit (a clean
+   working-copy commit `@` is always treated as the working copy, and edits in
+   it are folded into the last patch when exporting). A legacy chain ending
+   directly at a marker commit `@` is also accepted.
 3. Generates each `[PATCH]` commit's diff in standard git unified-diff format
    from the jj store using `jj-lib`'s unified diff presentation and writes it
-   back to its patch file; writes the
-   marker descriptions back into the `series` file (comments/blank lines are
-   preserved; marker order must match).
-4. Switches the workspace to a new empty working-copy commit on top of the
-   base.
+   back to its patch file; writes the marker descriptions into the `series`
+   file, creating or overwriting `<repo>/patches/series` (or `--series <path>`).
+4. Resets the existing working-copy commit `@` onto the base tree (same change
+   id and description, preserving the working commit) and snapshots the popped
+   result into it.
 5. Hides the temporary chain commits from the visible head set through
    `jj-lib` (no `jj abandon`, no descendant rewriting, no data deletion). In
    the normal case they disappear from `jj log` but remain in the repo store
@@ -133,7 +137,7 @@ this workspace.
    descends from the chain, those commits stay visible as ancestors and are
    left untouched (no stale workspace).
 6. Leaves the updated patch files and series file as working-copy changes in
-   the new `@` commit; commit them to keep the repository's history.
+   `@`; the user commits them to keep the repository's history.
 
 ### status
 

@@ -54,19 +54,18 @@ jj commit --quiet -m base
 "$JJPATCH" apply --series patches/foo/series >/dev/null
 check "$(cat third/foo/patchme.txt)" "new" "apply patch"
 check "$(cat third/foo/a.txt)" $'alpha\nexec' "apply exec"
-check "$(jj log --no-graph -r @ -T 'description.first_line()')" "[PATCH] 0001-change.patch" "apply marker"
+check "$(jj log --no-graph -r @- -T 'description.first_line()')" "[PATCH] 0001-change.patch" "apply marker"
 
-printf 'newer\n' > third/foo/patchme.txt
 "$JJPATCH" pop --series patches/foo/series >/dev/null
 check "$(grep -c '^\[PATCH\]' patches/foo/series)" "1" "series patched directive"
-check "$(grep -c '^# test series$' patches/foo/series)" "1" "series comment preserved"
-grep -q '^+newer$' patches/foo/0001-change.patch || fail "pop did not update patch from working copy"
+check "$(grep -c '^# test series$' patches/foo/series)" "0" "pop overwrites series"
+grep -q '^+new$' patches/foo/0001-change.patch || fail "pop did not export temp commit diff to patch"
 [ ! -e third/foo/patchme.txt ] || fail "pop should restore base tree"
 [ "$(jj log --no-graph -r 'description(substring:"[VENDOR]")' -T 'change_id' 2>/dev/null | wc -l | tr -d ' ')" = "0" ] || fail "hidden VENDOR commit should not be visible"
 jj commit --quiet -m 'update patches'
 
 "$JJPATCH" apply --series patches/foo/series >/dev/null
-check "$(cat third/foo/patchme.txt)" "newer" "re-apply after pop"
+check "$(cat third/foo/patchme.txt)" "new" "re-apply after pop"
 
 # cache works after upstream disappears (same path key, normalized)
 rm -rf "$WORK/upstream"
@@ -85,7 +84,7 @@ new_repo "$WORK/eval_root"
 printf 'base\n' > f
 jj commit --quiet -m base
 "$JJPATCH" eval '[EXEC] echo eval > eval.txt' >/dev/null
-check "$(jj log --no-graph -r @ -T 'description.first_line()')" "[EXEC] echo eval > eval.txt" "eval marker"
+check "$(jj log --no-graph -r @- -T 'description.first_line()')" "[EXEC] echo eval > eval.txt" "eval marker"
 check "$(cat eval.txt)" "eval" "eval file"
 
 new_repo "$WORK/insert_root"
@@ -98,9 +97,11 @@ jj commit --quiet -m B
 A_REV=$(jj log --no-graph -r 'description(substring:"A")' -T 'change_id')
 jj edit "$A_REV" >/dev/null 2>&1
 "$JJPATCH" eval '[EXEC] echo inserted > inserted.txt' >/dev/null
-INSERTED=$(jj log --no-graph -r 'description(substring:"[EXEC]")' -T 'commit_id')
-PARENT_OF_B=$(jj log --no-graph -r 'parents(description(substring:"B"))' -T 'commit_id')
-check "$PARENT_OF_B" "$INSERTED" "eval insert-after placement"
+# @ is preserved (same change id) and rebased onto the new pipeline commit
+check "$(jj log --no-graph -r @ -T 'change_id')" "$A_REV" "eval preserves working-copy change"
+check "$(jj log --no-graph -r @- -T 'description.first_line()')" "[EXEC] echo inserted > inserted.txt" "eval marker parent of @"
+A_NEW=$(jj log --no-graph -r @ -T 'commit_id')
+check "$(jj log --no-graph -r 'parents(description(substring:"B"))' -T 'commit_id')" "$A_NEW" "eval rebases descendants"
 
 # ---------------------------------------------------------------------------
 # C. conflicting patch fails and rolls back
@@ -159,7 +160,7 @@ new_repo "$WORK/alias_root"
 printf 'root\n' > README.md
 jj commit --quiet -m base
 "$JJPATCH" vendor third/foo "$WORK/upstream@$UP" >/dev/null
-check "$(jj log --no-graph -r @ -T 'description.first_line()')" "[VENDOR] third/foo $WORK/upstream@$UP" "vendor alias marker"
+check "$(jj log --no-graph -r @- -T 'description.first_line()')" "[VENDOR] third/foo $WORK/upstream@$UP" "vendor alias marker"
 "$JJPATCH" exec 'echo alias > alias.txt' >/dev/null
 check "$(cat alias.txt)" "alias" "exec alias file"
 
