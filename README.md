@@ -30,8 +30,13 @@ It reads an ordered `series` file containing:
 - `[PATCH] <path>` applies `<path>` relative to the directory containing the
   `series` file. Patches are parsed and applied by the built-in strict
   unified-diff applier (exact context, no fuzz, no reject files, no 3-way
-  merge). Text changes, file creation/deletion, mode changes, and
-  rename/copy metadata are supported; binary patches are rejected.
+  merge). Standard git-style unified diffs are supported, including text
+  changes, file creation/deletion, mode changes, symlinks (120000),
+  rename/copy metadata, and binary patches (`GIT binary patch`, `literal` and
+  `delta` blocks). Paths are quoted with standard git C-style quoting when
+  needed. Submodule (160000) changes are rejected. An optional quahog-style
+  description preamble before the diff is preserved as the commit description
+  body and written back by `pop`.
 
 ## Commands
 
@@ -114,8 +119,9 @@ this workspace.
 1. Snapshots the working copy (so edits to the final `[PATCH]` commit are
    captured).
 2. Walks the marker chain ending at `@` back to the base commit.
-3. Generates each `[PATCH]` commit's diff from the jj store using `jj-lib`'s
-   unified diff presentation and writes it back to its patch file; writes the
+3. Generates each `[PATCH]` commit's diff in standard git unified-diff format
+   from the jj store using `jj-lib`'s unified diff presentation and writes it
+   back to its patch file; writes the
    marker descriptions back into the `series` file (comments/blank lines are
    preserved; marker order must match).
 4. Switches the workspace to a new empty working-copy commit on top of the

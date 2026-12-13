@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.2.1
+
+### Added
+
+- Symlink patch support (creation, modification, deletion) on Unix.
+- Binary patch support using standard `GIT binary patch` format: export emits
+  `literal` blocks (forward + reverse); import accepts both `literal` and
+  `delta` blocks from git-generated binary patches.
+- Patch export now uses standard git unified-diff format with full-index
+  `index` lines, standard mode headers, standard hunk range formatting, and
+  git C-style path quoting for special characters.
+- Empty patches are treated as no-op commits; file<->directory replacements and
+  empty directory pruning are handled; patched/vendored paths are force-tracked
+  even if ignored by `.gitignore`.
+- Quahog-style patch description preambles are preserved in the commit
+  description body and written back by `pop`.
+
+
 ## 0.2.0
 
 ### Changed

@@ -1,6 +1,6 @@
 [package]
 name = "jjpatch"
-version = "0.2.0"
+version = "0.2.1"
 description = "A patch/vendor pipeline on top of Jujutsu (jj)"
 repository = "https://github.com/way-zer/jj-patch"
 edition = "2021"
@@ -23,3 +23,4 @@ gix = { version = "0.90.0", default-features = false, features = [
 ] }
 bstr = "1.14.0"
 jiff = "1.1.1"
+zlib-rs = "0.6.9"

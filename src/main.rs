@@ -19,12 +19,15 @@ use jj_lib::default_backend_factories::default_backend_factories;
 use jj_lib::default_backend_factories::default_working_copy_factories;
 use jj_lib::default_backend_factories::default_workspace_loader_factory;
 use jj_lib::gitignore::GitIgnoreFile;
+use jj_lib::matchers::FilesMatcher;
 use jj_lib::matchers::EverythingMatcher;
 use jj_lib::matchers::NothingMatcher;
+use jj_lib::matchers::PrefixMatcher;
 use jj_lib::merged_tree::MergedTree;
 use jj_lib::repo::ReadonlyRepo;
 use jj_lib::repo::Repo;
 use jj_lib::repo_path::RepoPath;
+use jj_lib::repo_path::RepoPathBuf;
 use jj_lib::fileset::FilesetAliasesMap;
 use jj_lib::id_prefix::IdPrefixContext;
 use jj_lib::object_id::ObjectId as _;
@@ -65,6 +68,12 @@ enum EntryKind {
 struct Entry {
     line: String,
     kind: EntryKind,
+}
+
+#[derive(Debug, Clone)]
+enum ForceTrack {
+    Files(Vec<RepoPathBuf>),
+    Prefix(Vec<RepoPathBuf>),
 }
 
 // ---------------------------------------------------------------------------
@@ -393,6 +402,10 @@ impl App {
     /// Snapshots the working copy into `@`. Commits a jj operation only if
     /// the tree changed.
     async fn snapshot(&mut self) -> Result<()> {
+        self.snapshot_with_force(None).await
+    }
+
+    async fn snapshot_with_force(&mut self, force: Option<&ForceTrack>) -> Result<()> {
         let name = self.workspace_name();
         self.reload_head().await?;
         let repo = self.repo.clone();
@@ -433,11 +446,26 @@ impl App {
         let base_ignores = GitIgnoreFile::empty();
         let everything = EverythingMatcher;
         let nothing = NothingMatcher;
+        let files_matcher = match force {
+            Some(ForceTrack::Files(paths)) => Some(FilesMatcher::new(paths.iter())),
+            _ => None,
+        };
+        let prefix_matcher = match force {
+            Some(ForceTrack::Prefix(paths)) => Some(PrefixMatcher::new(paths.iter())),
+            _ => None,
+        };
+        let force_matcher: &dyn jj_lib::matchers::Matcher = if let Some(m) = &files_matcher {
+            m
+        } else if let Some(m) = &prefix_matcher {
+            m
+        } else {
+            &nothing
+        };
         let options = SnapshotOptions {
             base_ignores,
             progress: None,
             start_tracking_matcher: &everything,
-            force_tracking_matcher: &nothing,
+            force_tracking_matcher: force_matcher,
             max_new_file_size: u64::MAX,
         };
         let (new_tree, _stats) = locked_ws
@@ -636,6 +664,10 @@ impl App {
     /// workspace commit. Equivalent to `jj op restore` for our purposes.
     async fn rollback_to(&mut self, target: &Arc<ReadonlyRepo>) -> Result<()> {
         let name = self.workspace_name();
+        // Capture any partial working-tree mutations left by the failed
+        // directive first, so the checkout back to the target commit knows to
+        // restore/remove those files.
+        self.snapshot().await?;
         let current = self
             .workspace
             .load_at_head()
@@ -698,9 +730,10 @@ async fn eval_entry(app: &mut App, entry: &Entry) -> Result<()> {
         if !reuse_current {
             app.insert_after_wc().await?;
         }
-        apply_entry(app, &app.root.clone(), entry).await?;
-        app.snapshot().await?;
-        app.describe_wc(&entry.line).await?;
+        let (force, body) = apply_entry(app, &app.root.clone(), entry).await?;
+        app.snapshot_with_force(force.as_ref()).await?;
+        let description = commit_description(&entry.line, body.as_deref());
+        app.describe_wc(&description).await?;
         Ok(())
     }
     .await;
@@ -815,9 +848,10 @@ async fn apply_entries(
             let cur_id = cur.id().clone();
             app.new_commit_on(&cur_id).await?;
         }
-        apply_entry(app, series_dir, entry).await?;
-        app.snapshot().await?;
-        app.describe_wc(&entry.line).await?;
+        let (force, body) = apply_entry(app, series_dir, entry).await?;
+        app.snapshot_with_force(force.as_ref()).await?;
+        let description = commit_description(&entry.line, body.as_deref());
+        app.describe_wc(&description).await?;
     }
     println!(
         "applied {} series entries on top of {}; working copy is the final pipeline commit",
@@ -827,10 +861,17 @@ async fn apply_entries(
     Ok(())
 }
 
-async fn apply_entry(app: &App, series_dir: &Path, entry: &Entry) -> Result<()> {
+async fn apply_entry(
+    app: &App,
+    series_dir: &Path,
+    entry: &Entry,
+) -> Result<(Option<ForceTrack>, Option<String>)> {
     match &entry.kind {
         EntryKind::Vendor { dir, repo, rev } => {
-            vendor::vendor_into(&app.root, dir, repo, rev.as_deref())
+            vendor::vendor_into(&app.root, dir, repo, rev.as_deref())?;
+            let path = RepoPathBuf::from_internal_string(dir)
+                .map_err(|e| format!("invalid vendor dir {dir:?}: {e}"))?;
+            Ok((Some(ForceTrack::Prefix(vec![path])), None))
         }
         EntryKind::Exec { cmd } => {
             #[cfg(windows)]
@@ -852,7 +893,7 @@ async fn apply_entry(app: &App, series_dir: &Path, entry: &Entry) -> Result<()> 
             if !status.success() {
                 return Err(format!("EXEC command failed with {status}: {cmd}"));
             }
-            Ok(())
+            Ok((None, None))
         }
         EntryKind::Patch { path } => {
             let patch_path = safe_join(series_dir, path)?;
@@ -863,8 +904,34 @@ async fn apply_entry(app: &App, series_dir: &Path, entry: &Entry) -> Result<()> 
                 .map_err(|e| format!("read patch {}: {e}", patch_path.display()))?;
             let parsed = patch::parse_patch(&bytes)
                 .map_err(|e| format!("patch does not apply cleanly: {}: {e}", patch_path.display()))?;
+            let mut paths = Vec::new();
+            for fp in &parsed.files {
+                for p in [
+                    &fp.old_path,
+                    &fp.new_path,
+                    &fp.rename_from,
+                    &fp.rename_to,
+                    &fp.copy_from,
+                    &fp.copy_to,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    let rp = RepoPathBuf::from_internal_string(p.as_str())
+                        .map_err(|e| format!("invalid patch path {p:?}: {e}"))?;
+                    if !paths.contains(&rp) {
+                        paths.push(rp);
+                    }
+                }
+            }
             patch::apply_patch(&app.root, &parsed)
-                .map_err(|e| format!("patch does not apply cleanly: {}: {e}", patch_path.display()))
+                .map_err(|e| format!("patch does not apply cleanly: {}: {e}", patch_path.display()))?;
+            let body = if parsed.description.is_empty() {
+                None
+            } else {
+                Some(parsed.description.clone())
+            };
+            Ok((Some(ForceTrack::Files(paths)), body))
         }
     }
 }
@@ -944,8 +1011,17 @@ async fn cmd_pop(app: &mut App, series_opt: Option<&str>) -> Result<()> {
                 .await
                 .map_err(|e| format!("read parent commit: {e}"))?;
             let diff = export_commit_diff(&repo.store(), &parent.tree(), &commit.tree()).await?;
+            let body = description_body(commit.description());
+            let content = if body.is_empty() {
+                diff
+            } else {
+                let mut out = body.into_bytes();
+                out.extend_from_slice(b"\n\n");
+                out.extend_from_slice(&diff);
+                out
+            };
             let patch_path = safe_join(series_dir, path)?;
-            patch_writes.push((patch_path, diff));
+            patch_writes.push((patch_path, content));
         }
     }
 
@@ -1097,19 +1173,19 @@ async fn tree_value_to_content(
     store: &Arc<Store>,
     path: &RepoPath,
     value: &TreeValue,
-) -> Result<Option<(Vec<u8>, u32)>> {
+) -> Result<Option<(Vec<u8>, u32, String)>> {
     match value {
         TreeValue::File { id, executable, .. } => {
             let bytes = read_store_file(store, path, id).await?;
             let mode = if *executable { 0o100755 } else { 0o100644 };
-            Ok(Some((bytes, mode)))
+            Ok(Some((bytes, mode, id.hex())))
         }
         TreeValue::Symlink(id) => {
             let target = store
                 .read_symlink(path, id)
                 .await
                 .map_err(|e| format!("read symlink {}: {e}", path.as_internal_file_string()))?;
-            Ok(Some((target.into_bytes(), 0o120000)))
+            Ok(Some((target.into_bytes(), 0o120000, id.hex())))
         }
         TreeValue::GitSubmodule(_) => Err(format!(
             "submodule changes are not supported in patch export: {}",
@@ -1160,8 +1236,12 @@ async fn export_commit_diff(
         let path = entry.path.as_internal_file_string().to_string();
         let diff = patch::format_file_diff(
             &path,
-            before_content.as_ref().map(|(b, m)| (b.as_slice(), *m)),
-            after_content.as_ref().map(|(b, m)| (b.as_slice(), *m)),
+            before_content
+                .as_ref()
+                .map(|(b, m, h)| (b.as_slice(), *m, h.as_str())),
+            after_content
+                .as_ref()
+                .map(|(b, m, h)| (b.as_slice(), *m, h.as_str())),
         )?;
         out.extend_from_slice(&diff);
     }
@@ -1297,6 +1377,21 @@ fn split_repo_rev(spec: &str) -> (String, Option<String>) {
 
 fn first_line(desc: &str) -> &str {
     desc.lines().next().unwrap_or("")
+}
+
+fn commit_description(line: &str, body: Option<&str>) -> String {
+    match body {
+        Some(body) if !body.is_empty() => format!("{line}\n\n{body}"),
+        _ => line.to_string(),
+    }
+}
+
+/// Extracts the body of a commit description, dropping the first line and at
+/// most one leading blank separator line (the format produced by apply).
+fn description_body(desc: &str) -> String {
+    let rest = desc.split_once('\n').map(|(_, rest)| rest).unwrap_or("");
+    let rest = rest.strip_prefix('\n').unwrap_or(rest);
+    rest.trim_end_matches('\n').to_string()
 }
 
 fn is_marker(desc: &str) -> bool {

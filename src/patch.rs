@@ -22,6 +22,17 @@ pub struct Hunk {
 }
 
 #[derive(Debug, Clone)]
+pub struct BinaryBlock {
+    pub is_delta: bool,
+    pub payload: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BinaryPatch {
+    pub forward: BinaryBlock,
+}
+
+#[derive(Debug, Clone)]
 pub struct FilePatch {
     pub old_path: Option<String>,
     pub new_path: Option<String>,
@@ -32,11 +43,15 @@ pub struct FilePatch {
     pub copy_from: Option<String>,
     pub copy_to: Option<String>,
     pub hunks: Vec<Hunk>,
+    pub binary: Option<BinaryPatch>,
 }
 
 #[derive(Debug, Clone)]
 pub struct PatchSet {
     pub files: Vec<FilePatch>,
+    /// Optional description text before the first diff section (quahog/quilt
+    /// style patch preamble).
+    pub description: String,
 }
 
 fn split_lines(data: &[u8]) -> Vec<&[u8]> {
@@ -54,7 +69,6 @@ fn strip_eol(mut line: &[u8]) -> &[u8] {
 }
 
 fn parse_unquoted(raw: &str) -> Result<String> {
-    let raw = raw.trim();
     if raw.is_empty() {
         return Err("empty path in patch".to_string());
     }
@@ -75,9 +89,13 @@ fn parse_unquoted(raw: &str) -> Result<String> {
                     return Err(format!("invalid escape in quoted path: {raw:?}"));
                 }
                 match bytes[i] {
+                    b'a' => out.push(0x07),
+                    b'b' => out.push(0x08),
                     b'n' => out.push(b'\n'),
                     b't' => out.push(b'\t'),
                     b'r' => out.push(b'\r'),
+                    b'f' => out.push(0x0c),
+                    b'v' => out.push(0x0b),
                     b'"' => out.push(b'"'),
                     b'\\' => out.push(b'\\'),
                     b'0'..=b'7' => {
@@ -132,10 +150,37 @@ fn validate_repo_relative(path: &str) -> Result<()> {
     Ok(())
 }
 
+fn split_quoted_token(raw: &str) -> Result<(&str, &str)> {
+    if !raw.starts_with('"') {
+        return Err(format!("expected quoted path token, got {raw:?}"));
+    }
+    let bytes = raw.as_bytes();
+    let mut end = 1usize;
+    let mut escaped = false;
+    while end < bytes.len() {
+        let b = bytes[end];
+        if escaped {
+            escaped = false;
+        } else if b == b'\\' {
+            escaped = true;
+        } else if b == b'"' {
+            end += 1;
+            return Ok((&raw[..end], &raw[end..]));
+        }
+        end += 1;
+    }
+    Err(format!("unterminated quoted path in patch: {raw:?}"))
+}
+
 /// Parses a path from a `---`/`+++` line. `-p1` is applied.
 fn parse_diff_path(raw: &str) -> Result<Option<String>> {
-    let raw = raw.split('\t').next().unwrap_or("").trim();
-    let decoded = parse_unquoted(raw)?;
+    let token = if raw.starts_with('"') {
+        let (tok, _rest) = split_quoted_token(raw)?;
+        tok
+    } else {
+        raw.split('\t').next().unwrap_or(raw)
+    };
+    let decoded = parse_unquoted(token)?;
     if decoded == "/dev/null" {
         return Ok(None);
     }
@@ -153,16 +198,37 @@ fn parse_diff_path(raw: &str) -> Result<Option<String>> {
 }
 
 fn parse_rename_path(raw: &str) -> Result<String> {
-    let decoded = parse_unquoted(raw.split('\t').next().unwrap_or(raw).trim())?;
+    let decoded = parse_unquoted(raw)?;
     validate_repo_relative(&decoded)?;
     Ok(decoded)
 }
 
+fn strip_git_prefix(token: &str, prefix: &str) -> Result<String> {
+    let decoded = parse_unquoted(token)?;
+    let stripped = decoded
+        .strip_prefix(prefix)
+        .ok_or_else(|| format!("expected {prefix:?} prefix in diff --git header: {decoded:?}"))?;
+    let stripped = stripped.to_string();
+    validate_repo_relative(&stripped)?;
+    Ok(stripped)
+}
+
 fn parse_header_paths(rest: &str) -> Result<(String, String)> {
-    // `diff --git a/<old> b/<new>`. Spaces in names are ambiguous in this
-    // header; we try to find a split where both sides have matching `a/` and
-    // `b/` prefixes and prefer identical suffixes (the common non-rename case).
-    let rest = rest.trim();
+    // `diff --git a/<old> b/<new>`. Paths containing whitespace or special
+    // characters may be C-quoted by git.
+    if rest.starts_with('"') {
+        let (t1, after) = split_quoted_token(rest)?;
+        let after = after
+            .strip_prefix(' ')
+            .ok_or_else(|| format!("cannot parse diff --git header: {rest:?}"))?;
+        let (t2, _) = if after.starts_with('"') {
+            split_quoted_token(after)?
+        } else {
+            (after, "")
+        };
+        return Ok((strip_git_prefix(t1, "a/")?, strip_git_prefix(t2, "b/")?));
+    }
+    let rest = rest.trim_end();
     let mut candidates = Vec::new();
     for (idx, _) in rest.match_indices(" b/") {
         let left = &rest[..idx];
@@ -173,13 +239,39 @@ fn parse_header_paths(rest: &str) -> Result<(String, String)> {
             }
         }
     }
-    if let Some((a, b)) = candidates.iter().find(|(a, b)| a == b) {
-        return Ok((a.clone(), b.clone()));
+    let (a, b) = if let Some((a, b)) = candidates.iter().find(|(a, b)| a == b) {
+        (a.clone(), b.clone())
+    } else if let Some((a, b)) = candidates.first() {
+        (a.clone(), b.clone())
+    } else {
+        return Err(format!("cannot parse diff --git header: {rest:?}"));
+    };
+    validate_repo_relative(&a)?;
+    validate_repo_relative(&b)?;
+    Ok((a, b))
+}
+
+fn quote_git_path(path: &str) -> String {
+    let needs_quote = path.bytes().any(|b| {
+        b < 0x20 || b == 0x7f || b == b'"' || b == b'\\' || b == b' ' || b >= 0x80
+    });
+    if !needs_quote {
+        return path.to_string();
     }
-    if let Some((a, b)) = candidates.first() {
-        return Ok((a.clone(), b.clone()));
+    let mut out = String::from("\"");
+    for b in path.bytes() {
+        match b {
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            0x20..=0x7e => out.push(b as char),
+            _ => out.push_str(&format!("\\{:03o}", b)),
+        }
     }
-    Err(format!("cannot parse diff --git header: {rest:?}"))
+    out.push('"');
+    out
 }
 
 fn parse_hunk_header(line: &str) -> Result<(usize, usize, usize, usize)> {
@@ -319,11 +411,291 @@ impl<'a> Parser<'a> {
         }
         Ok(hunks)
     }
+
+    fn parse_binary_patch(&mut self) -> Result<BinaryPatch> {
+        let mut blocks = Vec::new();
+        loop {
+            while self.idx < self.lines.len() && strip_eol(self.lines[self.idx]).is_empty() {
+                self.idx += 1;
+            }
+            if self.idx >= self.lines.len() {
+                break;
+            }
+            let line = self.line_str(self.idx)?.to_string();
+            let (is_delta, size_str) = if let Some(rest) = line.strip_prefix("literal ") {
+                (false, rest)
+            } else if let Some(rest) = line.strip_prefix("delta ") {
+                (true, rest)
+            } else {
+                break;
+            };
+            let size: usize = size_str
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid binary patch size: {line:?}"))?;
+            self.idx += 1;
+            let mut compressed = Vec::new();
+            while self.idx < self.lines.len() {
+                let l = strip_eol(self.lines[self.idx]);
+                if l.is_empty() {
+                    self.idx += 1;
+                    break;
+                }
+                if l.starts_with(b"diff --git ")
+                    || l.starts_with(b"literal ")
+                    || l.starts_with(b"delta ")
+                {
+                    break;
+                }
+                compressed.extend_from_slice(&decode_binary_line(l)?);
+                self.idx += 1;
+            }
+            let payload = inflate_exact(&compressed, size)?;
+            blocks.push(BinaryBlock { is_delta, payload });
+        }
+        let mut iter = blocks.into_iter();
+        let forward = iter
+            .next()
+            .ok_or_else(|| "GIT binary patch without literal/delta block".to_string())?;
+        Ok(BinaryPatch { forward })
+    }
+}
+
+const BASE85: &[u8; 85] =
+    b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~";
+
+fn base85_decode_char(c: u8) -> Result<u32> {
+    BASE85
+        .iter()
+        .position(|&b| b == c)
+        .map(|p| p as u32)
+        .ok_or_else(|| format!("invalid base85 character: {:?}", c as char))
+}
+
+fn decode_binary_line(line: &[u8]) -> Result<Vec<u8>> {
+    if line.is_empty() {
+        return Err("empty binary patch data line".to_string());
+    }
+    let n = match line[0] {
+        b'A'..=b'Z' => (line[0] - b'A' + 1) as usize,
+        b'a'..=b'z' => (line[0] - b'a' + 27) as usize,
+        _ => return Err(format!("invalid binary patch line length: {:?}", line[0] as char)),
+    };
+    let groups = n.div_ceil(4);
+    if line.len() != 1 + groups * 5 {
+        return Err(format!(
+            "invalid binary patch line length: expected {} bytes, got {}",
+            1 + groups * 5,
+            line.len()
+        ));
+    }
+    let mut out = Vec::with_capacity(n);
+    let mut idx = 1;
+    for g in 0..groups {
+        let mut acc: u64 = 0;
+        for j in 0..5 {
+            let d = base85_decode_char(line[idx + j])? as u64;
+            acc = acc * 85 + d;
+        }
+        idx += 5;
+        if acc > u32::MAX as u64 {
+            return Err("invalid base85 value in binary patch".to_string());
+        }
+        let bytes = (acc as u32).to_be_bytes();
+        let take = (n - g * 4).min(4);
+        out.extend_from_slice(&bytes[..take]);
+    }
+    Ok(out)
+}
+
+fn encode_binary_line(chunk: &[u8]) -> String {
+    let n = chunk.len();
+    let len_char = if n <= 26 {
+        (b'A' + n as u8 - 1) as char
+    } else {
+        (b'a' + n as u8 - 27) as char
+    };
+    let mut s = String::new();
+    s.push(len_char);
+    for group in chunk.chunks(4) {
+        let mut acc: u32 = 0;
+        for i in 0..4 {
+            acc <<= 8;
+            if i < group.len() {
+                acc |= group[i] as u32;
+            }
+        }
+        let mut digits = [0u8; 5];
+        let mut v = acc;
+        for i in (0..5).rev() {
+            digits[i] = (v % 85) as u8;
+            v /= 85;
+        }
+        for d in digits {
+            s.push(BASE85[d as usize] as char);
+        }
+    }
+    s
+}
+
+fn deflate_bytes(data: &[u8]) -> Result<Vec<u8>> {
+    let mut out = vec![0u8; zlib_rs::compress_bound(data.len()).max(16)];
+    let (compressed, rc) =
+        zlib_rs::compress_slice(&mut out, data, zlib_rs::DeflateConfig::default());
+    if rc != zlib_rs::ReturnCode::Ok {
+        return Err(format!("zlib compression failed: {rc:?}"));
+    }
+    Ok(compressed.to_vec())
+}
+
+fn inflate_exact(compressed: &[u8], size: usize) -> Result<Vec<u8>> {
+    if size == 0 {
+        return Ok(Vec::new());
+    }
+    let mut out = vec![0u8; size];
+    let (decoded, rc) =
+        zlib_rs::decompress_slice(&mut out, compressed, zlib_rs::InflateConfig::default());
+    if rc != zlib_rs::ReturnCode::Ok && rc != zlib_rs::ReturnCode::StreamEnd {
+        return Err(format!("zlib decompression failed: {rc:?}"));
+    }
+    if decoded.len() != size {
+        return Err(format!(
+            "binary patch payload size mismatch: expected {size}, got {}",
+            decoded.len()
+        ));
+    }
+    Ok(decoded.to_vec())
+}
+
+fn encode_binary_blocks(forward: &[u8], reverse: &[u8]) -> Result<Vec<u8>> {
+    let mut out = b"GIT binary patch\n".to_vec();
+    for data in [forward, reverse] {
+        let compressed = deflate_bytes(data)?;
+        out.extend_from_slice(format!("literal {}\n", data.len()).as_bytes());
+        for chunk in compressed.chunks(52) {
+            out.extend_from_slice(encode_binary_line(chunk).as_bytes());
+            out.push(b'\n');
+        }
+        out.push(b'\n');
+    }
+    Ok(out)
+}
+
+fn read_delta_size(data: &[u8], pos: &mut usize) -> Result<usize> {
+    let mut size: u64 = 0;
+    let mut shift: u32 = 0;
+    loop {
+        if *pos >= data.len() {
+            return Err("truncated delta header".to_string());
+        }
+        let b = data[*pos];
+        *pos += 1;
+        let part = ((b & 0x7f) as u64)
+            .checked_shl(shift)
+            .ok_or_else(|| "delta size overflow".to_string())?;
+        size = size
+            .checked_add(part)
+            .ok_or_else(|| "delta size overflow".to_string())?;
+        if b & 0x80 == 0 {
+            break;
+        }
+        shift += 7;
+        if shift >= 64 {
+            return Err("invalid delta header".to_string());
+        }
+    }
+    usize::try_from(size).map_err(|_| "delta size too large".to_string())
+}
+
+fn apply_git_delta(base: &[u8], delta: &[u8]) -> Result<Vec<u8>> {
+    let mut pos = 0usize;
+    let expected_old = read_delta_size(delta, &mut pos)?;
+    if expected_old != base.len() {
+        return Err(format!(
+            "binary delta base size mismatch: expected {expected_old}, got {}",
+            base.len()
+        ));
+    }
+    let expected_new = read_delta_size(delta, &mut pos)?;
+    let mut out = Vec::with_capacity(expected_new.min(1024 * 1024));
+    while pos < delta.len() {
+        let cmd = delta[pos];
+        pos += 1;
+        if cmd & 0x80 != 0 {
+            let mut off: usize = 0;
+            let mut size: usize = 0;
+            for i in 0..4 {
+                if cmd & (1 << i) != 0 {
+                    if pos >= delta.len() {
+                        return Err("truncated delta copy offset".to_string());
+                    }
+                    off |= (delta[pos] as usize) << (8 * i);
+                    pos += 1;
+                }
+            }
+            for i in 0..3 {
+                if cmd & (1 << (4 + i)) != 0 {
+                    if pos >= delta.len() {
+                        return Err("truncated delta copy size".to_string());
+                    }
+                    size |= (delta[pos] as usize) << (8 * i);
+                    pos += 1;
+                }
+            }
+            if size == 0 {
+                size = 0x10000;
+            }
+            let end = off
+                .checked_add(size)
+                .ok_or_else(|| "delta copy range overflow".to_string())?;
+            if end > base.len() {
+                return Err("delta copy range out of bounds".to_string());
+            }
+            out.extend_from_slice(&base[off..end]);
+        } else if cmd != 0 {
+            let n = cmd as usize;
+            if pos + n > delta.len() {
+                return Err("truncated delta literal".to_string());
+            }
+            out.extend_from_slice(&delta[pos..pos + n]);
+            pos += n;
+        } else {
+            return Err("invalid delta opcode 0".to_string());
+        }
+    }
+    if out.len() != expected_new {
+        return Err(format!(
+            "delta result size mismatch: expected {expected_new}, got {}",
+            out.len()
+        ));
+    }
+    Ok(out)
 }
 
 pub fn parse_patch(data: &[u8]) -> Result<PatchSet> {
+    let all_lines = split_lines(data);
+    let mut section_start = None;
+    for i in 0..all_lines.len() {
+        let l = strip_eol(all_lines[i]);
+        if l.starts_with(b"diff --git ")
+            || (l.starts_with(b"--- ")
+                && i + 1 < all_lines.len()
+                && strip_eol(all_lines[i + 1]).starts_with(b"+++ "))
+        {
+            section_start = Some(i);
+            break;
+        }
+    }
+    let preamble_bytes: Vec<u8> = match section_start {
+        Some(i) => all_lines[..i].concat(),
+        None => data.to_vec(),
+    };
+    let description = String::from_utf8(preamble_bytes)
+        .map_err(|_| "patch description preamble is not UTF-8".to_string())?
+        .trim_end()
+        .to_string();
     let mut parser = Parser {
-        lines: split_lines(data),
+        lines: all_lines,
         idx: 0,
     };
     let mut files: Vec<FilePatch> = Vec::new();
@@ -344,6 +716,7 @@ pub fn parse_patch(data: &[u8]) -> Result<PatchSet> {
                 copy_from: None,
                 copy_to: None,
                 hunks: Vec::new(),
+                binary: None,
             };
             let mut saw_markers = false;
             while parser.idx < parser.lines.len() {
@@ -399,10 +772,15 @@ pub fn parse_patch(data: &[u8]) -> Result<PatchSet> {
                     let p = parse_rename_path(rest)?;
                     fp.copy_to = Some(p.clone());
                     fp.new_path = Some(p);
-                } else if pline.starts_with("GIT binary patch")
-                    || pline.starts_with("Binary files ")
-                {
-                    return Err("binary patches are not supported".to_string());
+                } else if pline == "GIT binary patch" {
+                    parser.idx += 1;
+                    fp.binary = Some(parser.parse_binary_patch()?);
+                    break;
+                } else if pline.starts_with("Binary files ") {
+                    return Err(
+                        "binary diff has no patch data (use a binary diff such as git diff --binary)"
+                            .to_string(),
+                    );
                 } else if let Some(rest) = pline.strip_prefix("index ") {
                     // `index <old>..<new> [mode]`
                     if let Some(mode_str) = rest.split_whitespace().nth(1) {
@@ -421,12 +799,10 @@ pub fn parse_patch(data: &[u8]) -> Result<PatchSet> {
                     // metadata only
                 } else if pline.starts_with("\\") {
                     // newline marker (handled with hunks)
-                } else if pline.starts_with("literal ")
-                    || pline.starts_with("delta ")
-                    || pline.starts_with("require to delete ")
+                } else if pline.starts_with("require to delete ")
                     || pline.starts_with("require to create ")
                 {
-                    return Err("binary patches are not supported".to_string());
+                    return Err("unsupported binary patch format".to_string());
                 } else if pline.trim().is_empty() {
                     // ignore trailing blank separator lines
                 } else {
@@ -466,18 +842,20 @@ pub fn parse_patch(data: &[u8]) -> Result<PatchSet> {
                 copy_from: None,
                 copy_to: None,
                 hunks,
+                binary: None,
             });
         } else if line.starts_with("@@ ") {
             return Err("hunk without a file header in patch".to_string());
+        } else if line == "GIT binary patch" {
+            return Err("binary patch has no diff --git file header".to_string());
         } else {
             // Preamble/description or blank line.
             parser.idx += 1;
         }
     }
-    if files.is_empty() {
-        return Err("patch contains no file changes".to_string());
-    }
-    Ok(PatchSet { files })
+    // A patch with no file sections represents an empty diff; its preamble
+    // (if any) is preserved as the commit description body.
+    Ok(PatchSet { files, description })
 }
 
 fn parse_mode(s: &str) -> Result<u32> {
@@ -582,6 +960,7 @@ enum FsOp {
         path: PathBuf,
         content: Vec<u8>,
         exec: Option<bool>,
+        symlink: bool,
     },
     Delete {
         path: PathBuf,
@@ -590,6 +969,38 @@ enum FsOp {
         path: PathBuf,
         exec: bool,
     },
+}
+
+fn read_symlink_target(path: &Path) -> Result<Vec<u8>> {
+    let target = fs::read_link(path).map_err(|e| format!("read symlink {}: {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Ok(target.as_os_str().as_bytes().to_vec())
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(target.to_string_lossy().into_owned().into_bytes())
+    }
+}
+
+fn write_symlink(path: &Path, target: &[u8]) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let target = OsStr::from_bytes(target);
+        std::os::unix::fs::symlink(target, path)
+            .map_err(|e| format!("create symlink {}: {e}", path.display()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, target);
+        Err(format!(
+            "symlink patches are not supported on this platform: {}",
+            path.display()
+        ))
+    }
 }
 
 fn existing_executable(meta: &fs::Metadata) -> bool {
@@ -633,9 +1044,10 @@ pub fn apply_patch(root: &Path, patch: &PatchSet) -> Result<()> {
     let mut ops: Vec<FsOp> = Vec::new();
     for fp in &patch.files {
         for mode in [fp.old_mode, fp.new_mode].into_iter().flatten() {
-            if mode & 0o170000 != 0o100000 {
+            let kind = mode & 0o170000;
+            if kind != 0o100000 && kind != 0o120000 {
                 return Err(format!(
-                    "unsupported non-regular file mode {mode:o} in patch"
+                    "unsupported file mode {mode:o} in patch (only regular files and symlinks are supported)"
                 ));
             }
         }
@@ -654,32 +1066,62 @@ pub fn apply_patch(root: &Path, patch: &PatchSet) -> Result<()> {
                 return Err("inconsistent rename/copy header in patch".to_string());
             }
         }
-        let mut content = if let Some(rel) = source_rel {
-            let path = safe_repo_path(root, rel)?;
-            if !path.is_file() {
-                return Err(format!("patch source file not found: {rel}"));
-            }
-            fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?
-        } else {
+        let exists_lstat = |p: &Path| fs::symlink_metadata(p).is_ok();
+        if source_rel.is_none() {
             if let Some(rel) = target_rel {
                 let path = safe_repo_path(root, rel)?;
-                if path.exists() {
+                if exists_lstat(&path) {
                     return Err(format!("patch creates already-existing file: {rel}"));
                 }
             }
-            Vec::new()
+        }
+        let (mut content, source_is_symlink, old_exec) = if let Some(rel) = source_rel {
+            let path = safe_repo_path(root, rel)?;
+            let meta = fs::symlink_metadata(&path)
+                .map_err(|_| format!("patch source file not found: {rel}"))?;
+            if meta.is_dir() {
+                return Err(format!("patch source is a directory: {rel}"));
+            }
+            if meta.file_type().is_symlink() {
+                (
+                    read_symlink_target(&path)?,
+                    true,
+                    Some(false),
+                )
+            } else {
+                (
+                    fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?,
+                    false,
+                    Some(existing_executable(&meta)),
+                )
+            }
+        } else {
+            (Vec::new(), false, None)
         };
-        content = apply_hunks(new_rel.or(old_rel).unwrap_or(""), &content, &fp.hunks)?;
+        if let Some(binary) = &fp.binary {
+            if !fp.hunks.is_empty() {
+                return Err("patch mixes binary and text hunks".to_string());
+            }
+            content = if binary.forward.is_delta {
+                apply_git_delta(&content, &binary.forward.payload)?
+            } else {
+                binary.forward.payload.clone()
+            };
+        } else {
+            content = apply_hunks(new_rel.or(old_rel).unwrap_or(""), &content, &fp.hunks)?;
+        }
 
-        let old_exec = source_rel
-            .and_then(|rel| safe_repo_path(root, rel).ok())
-            .and_then(|p| fs::metadata(p).ok())
-            .map(|m| existing_executable(&m));
-        let new_exec = fp
-            .new_mode
-            .or(fp.old_mode)
-            .map(is_exec_mode)
-            .or(old_exec);
+        let new_is_symlink = match fp.new_mode {
+            Some(m) => m & 0o170000 == 0o120000,
+            None => source_is_symlink,
+        };
+        let new_exec = match fp.new_mode {
+            Some(m) => Some(is_exec_mode(m) && m & 0o170000 != 0o120000),
+            None => match fp.old_mode {
+                Some(m) => Some(is_exec_mode(m) && m & 0o170000 != 0o120000),
+                None => old_exec,
+            },
+        };
 
         if target_rel.is_none() {
             // Deletion.
@@ -694,8 +1136,11 @@ pub fn apply_patch(root: &Path, patch: &PatchSet) -> Result<()> {
             let from_rel = source_rel.ok_or_else(|| "rename/copy without source".to_string())?;
             let from_path = safe_repo_path(root, from_rel)?;
             if from_path != new_path {
-                if new_path.exists() && !is_copy {
-                    return Err(format!("rename target already exists: {}", new_path.display()));
+                if exists_lstat(&new_path) {
+                    return Err(format!(
+                        "rename/copy target already exists: {}",
+                        new_path.display()
+                    ));
                 }
                 if fp.new_mode.is_none() {
                     // Preserve source mode; no explicit chmod needed.
@@ -704,13 +1149,13 @@ pub fn apply_patch(root: &Path, patch: &PatchSet) -> Result<()> {
                     ops.push(FsOp::Delete { path: from_path });
                 }
             }
-        } else if source_rel.is_none() && new_path.exists() {
-            return Err(format!("patch creates already-existing file: {}", new_path.display()));
         }
 
         // Mode-only change with same source and target: avoid rewriting content.
         if fp.hunks.is_empty()
             && source_rel == target_rel
+            && !source_is_symlink
+            && !new_is_symlink
             && fp.old_mode.is_some()
             && fp.new_mode.is_some()
             && old_exec != new_exec
@@ -725,77 +1170,119 @@ pub fn apply_patch(root: &Path, patch: &PatchSet) -> Result<()> {
         }
         let need_write = source_rel != target_rel
             || !fp.hunks.is_empty()
+            || fp.binary.is_some()
             || fp.new_mode.is_some()
             || fp.old_mode.is_some()
-            || source_rel.is_none();
+            || source_rel.is_none()
+            || source_is_symlink != new_is_symlink;
         if need_write {
-            let explicit_mode = fp.new_mode.map(is_exec_mode);
+            let explicit_mode = fp
+                .new_mode
+                .map(|m| is_exec_mode(m) && m & 0o170000 != 0o120000);
             ops.push(FsOp::Write {
                 path: new_path,
                 content,
-                exec: explicit_mode.or_else(|| {
-                    if fp.hunks.is_empty() && fp.copy_from.is_some() {
-                        None
-                    } else {
-                        old_exec
-                    }
-                }),
+                exec: if new_is_symlink { None } else { explicit_mode.or(old_exec) },
+                symlink: new_is_symlink,
             });
         }
     }
 
+    let mut deletes = Vec::new();
+    let mut writes = Vec::new();
     for op in ops {
+        match op {
+            FsOp::Delete { .. } => deletes.push(op),
+            other => writes.push(other),
+        }
+    }
+    // Apply removals first so file<->directory and case-only type changes can
+    // be represented on the filesystem.
+    for op in deletes {
+        if let FsOp::Delete { path } = op {
+            let is_file = fs::symlink_metadata(&path)
+                .map(|m| m.file_type().is_file() || m.file_type().is_symlink())
+                .unwrap_or(false);
+            if is_file {
+                fs::remove_file(&path)
+                    .map_err(|e| format!("remove {}: {e}", path.display()))?;
+                // Prune now-empty parent directories (e.g. dir/ -> file).
+                let mut parent = path.parent().map(Path::to_path_buf);
+                while let Some(dir) = parent {
+                    if dir == root || !dir.starts_with(root) {
+                        break;
+                    }
+                    if fs::remove_dir(&dir).is_err() {
+                        break;
+                    }
+                    parent = dir.parent().map(Path::to_path_buf);
+                }
+            } else if fs::symlink_metadata(&path).is_ok() {
+                return Err(format!("cannot delete non-file: {}", path.display()));
+            }
+        }
+    }
+    for op in writes {
         match op {
             FsOp::Write {
                 path,
                 content,
                 exec,
+                symlink,
             } => {
+                if let Ok(meta) = fs::symlink_metadata(&path) {
+                    if meta.is_dir() && !meta.file_type().is_symlink() {
+                        // The directory may have become empty after deletions.
+                        fs::remove_dir(&path).map_err(|_| {
+                            format!("cannot write file over directory: {}", path.display())
+                        })?;
+                    } else if symlink || meta.file_type().is_symlink() {
+                        fs::remove_file(&path)
+                            .map_err(|e| format!("remove old path {}: {e}", path.display()))?;
+                    }
+                }
                 if let Some(parent) = path.parent() {
                     fs::create_dir_all(parent)
                         .map_err(|e| format!("create {}: {e}", parent.display()))?;
                 }
-                if path.is_dir() {
-                    return Err(format!("cannot write file over directory: {}", path.display()));
-                }
-                fs::write(&path, content)
-                    .map_err(|e| format!("write {}: {e}", path.display()))?;
-                if let Some(exec) = exec {
-                    set_executable(&path, exec)?;
-                }
-            }
-            FsOp::Delete { path } => {
-                if path.is_file() || path.is_symlink() {
-                    fs::remove_file(&path)
-                        .map_err(|e| format!("remove {}: {e}", path.display()))?;
-                } else if path.exists() {
-                    return Err(format!("cannot delete non-file: {}", path.display()));
+                if symlink {
+                    write_symlink(&path, &content)?;
+                } else {
+                    fs::write(&path, content)
+                        .map_err(|e| format!("write {}: {e}", path.display()))?;
+                    if let Some(exec) = exec {
+                        set_executable(&path, exec)?;
+                    }
                 }
             }
             FsOp::SetMode { path, exec } => set_executable(&path, exec)?,
+            FsOp::Delete { .. } => unreachable!(),
         }
     }
     Ok(())
 }
 
-/// Formats a unified diff (git-style) for a single file between two contents.
-/// Returns an empty string when the contents and modes are identical.
+/// Formats a standard git-style diff for a single file between two sides.
+/// Returns an empty byte vector when nothing differs.
+///
+/// `before`/`after` are `(content bytes, file mode, blob hash hex)`.
 pub fn format_file_diff(
     path: &str,
-    before: Option<(&[u8], u32)>,
-    after: Option<(&[u8], u32)>,
+    before: Option<(&[u8], u32, &str)>,
+    after: Option<(&[u8], u32, &str)>,
 ) -> Result<Vec<u8>> {
     let before_present = before.is_some();
     let after_present = after.is_some();
     if !before_present && !after_present {
         return Ok(Vec::new());
     }
-    let old_bytes = before.map(|(b, _)| b).unwrap_or(&[]);
-    let new_bytes = after.map(|(b, _)| b).unwrap_or(&[]);
-    let old_mode = before.map(|(_, m)| m).unwrap_or(0o100644);
-    let new_mode = after.map(|(_, m)| m).unwrap_or(0o100644);
+    let old_bytes = before.map(|(b, _, _)| b).unwrap_or(&[]);
+    let new_bytes = after.map(|(b, _, _)| b).unwrap_or(&[]);
+    let old_mode = before.map(|(_, m, _)| m).unwrap_or(0o100644);
+    let new_mode = after.map(|(_, m, _)| m).unwrap_or(0o100644);
     for (present, mode) in [(before_present, old_mode), (after_present, new_mode)] {
-        if present && mode & 0o170000 != 0o100000 {
+        let kind = mode & 0o170000;
+        if present && kind != 0o100000 && kind != 0o120000 {
             return Err(format!(
                 "non-regular file changes are not supported in patch export: {path}"
             ));
@@ -804,12 +1291,9 @@ pub fn format_file_diff(
     if old_bytes == new_bytes && old_mode == new_mode && before_present && after_present {
         return Ok(Vec::new());
     }
-    if old_bytes.contains(&0) || new_bytes.contains(&0) {
-        return Err(format!(
-            "binary file changes are not supported in patch export: {path}"
-        ));
-    }
-    let mode = |m: u32| -> &'static str {
+    let is_binary =
+        (before_present && old_bytes.contains(&0)) || (after_present && new_bytes.contains(&0));
+    let mode_str = |m: u32| -> &'static str {
         match m & 0o170000 {
             0o120000 => "120000",
             0o160000 => "160000",
@@ -822,26 +1306,62 @@ pub fn format_file_diff(
             }
         }
     };
+    let old_hash = before.map(|(_, _, h)| h).unwrap_or("");
+    let new_hash = after.map(|(_, _, h)| h).unwrap_or("");
+    let zero_hash = {
+        let len = if !old_hash.is_empty() {
+            old_hash.len()
+        } else if !new_hash.is_empty() {
+            new_hash.len()
+        } else {
+            40
+        };
+        "0".repeat(len)
+    };
     let mut out = Vec::new();
-    out.extend_from_slice(format!("diff --git a/{path} b/{path}\n").as_bytes());
+    out.extend_from_slice(
+        format!(
+            "diff --git {} {}\n",
+            quote_git_path(&format!("a/{path}")),
+            quote_git_path(&format!("b/{path}"))
+        )
+        .as_bytes(),
+    );
     if !before_present {
-        out.extend_from_slice(format!("new file mode {}\n", mode(new_mode)).as_bytes());
+        out.extend_from_slice(format!("new file mode {}\n", mode_str(new_mode)).as_bytes());
     } else if !after_present {
-        out.extend_from_slice(format!("deleted file mode {}\n", mode(old_mode)).as_bytes());
+        out.extend_from_slice(format!("deleted file mode {}\n", mode_str(old_mode)).as_bytes());
     } else if old_mode != new_mode {
-        out.extend_from_slice(format!("old mode {}\n", mode(old_mode)).as_bytes());
-        out.extend_from_slice(format!("new mode {}\n", mode(new_mode)).as_bytes());
-        if old_bytes == new_bytes {
+        out.extend_from_slice(format!("old mode {}\n", mode_str(old_mode)).as_bytes());
+        out.extend_from_slice(format!("new mode {}\n", mode_str(new_mode)).as_bytes());
+    }
+    if before_present && after_present {
+        if old_mode == new_mode {
+            out.extend_from_slice(
+                format!("index {old_hash}..{new_hash} {}\n", mode_str(new_mode)).as_bytes(),
+            );
+        } else if old_bytes != new_bytes {
+            out.extend_from_slice(format!("index {old_hash}..{new_hash}\n").as_bytes());
+        } else {
             return Ok(out);
         }
+    } else if before_present {
+        out.extend_from_slice(format!("index {old_hash}..{zero_hash}\n").as_bytes());
+    } else {
+        out.extend_from_slice(format!("index {zero_hash}..{new_hash}\n").as_bytes());
     }
+    if is_binary {
+        out.extend_from_slice(&encode_binary_blocks(new_bytes, old_bytes)?);
+        return Ok(out);
+    }
+    let ref_path = |prefix: &str| -> String { quote_git_path(&format!("{prefix}/{path}")) };
     let old_ref = if before_present {
-        format!("a/{path}")
+        ref_path("a")
     } else {
         "/dev/null".to_string()
     };
     let new_ref = if after_present {
-        format!("b/{path}")
+        ref_path("b")
     } else {
         "/dev/null".to_string()
     };
@@ -854,6 +1374,13 @@ pub fn format_file_diff(
         3,
         LineCompareMode::Exact,
     );
+    let range = |start: usize, count: usize| -> String {
+        if count == 1 {
+            format!("{start}")
+        } else {
+            format!("{start},{count}")
+        }
+    };
     for hunk in hunks {
         let lcount = hunk.left_line_range.end - hunk.left_line_range.start;
         let rcount = hunk.right_line_range.end - hunk.right_line_range.start;
@@ -867,7 +1394,14 @@ pub fn format_file_diff(
         } else {
             hunk.right_line_range.start + 1
         };
-        out.extend_from_slice(format!("@@ -{lstart},{lcount} +{rstart},{rcount} @@\n").as_bytes());
+        out.extend_from_slice(
+            format!(
+                "@@ -{} +{} @@\n",
+                range(lstart, lcount),
+                range(rstart, rcount)
+            )
+            .as_bytes(),
+        );
         for (kind, tokens) in &hunk.lines {
             let prefix = match kind {
                 DiffLineType::Context => ' ',
@@ -878,8 +1412,6 @@ pub fn format_file_diff(
             for (_, tok) in tokens {
                 line_bytes.extend_from_slice(tok);
             }
-            // Tokens from unzip_diff_hunks_to_lines are split into words, but
-            // concatenating them reconstructs the original line.
             if line_bytes.is_empty() {
                 line_bytes.push(b'\n');
             }

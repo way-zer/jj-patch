@@ -2148,13 +2148,14 @@ dependencies = [
 
 [[package]]
 name = "jjpatch"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bstr",
  "futures",
  "gix",
  "jiff 1.1.1",
  "jj-lib",
+ "zlib-rs",
 ]
 
 [[package]]
