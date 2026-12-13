@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.2.0
+
+### Changed
+
+- Replaced external `jj`, `git`, and `tar` subprocess calls with native
+  `jj-lib` and `gix` usage. The only external process now is the shell used by
+  `[EXEC]` (`sh -c` on Unix, `cmd /C` on Windows).
+- Repository operations (`apply`, `pop`, `eval`, `status`) now load workspaces
+  and transactions through `jj-lib`, including native working-copy snapshot,
+  checkout, commit creation/rewriting, insert-after, hide, and view rollback.
+- `[PATCH]` application uses a built-in strict unified-diff parser/applier
+  (text files, add/delete, mode changes, rename/copy metadata). Binary patches
+  and symlink round-trips are not supported and fail with an error.
+- `[VENDOR]` uses `gix` to maintain the cached bare mirror and extracts the
+  requested tree directly into the working copy. Cache hits for an existing
+  revision remain offline.
+- `pop` generates patch files from jj tree diffs via `jj-lib` diff
+  presentation instead of calling `jj diff --git`.
+- Apply/eval rollback restores the jj view and checks out the previous
+  working-copy commit natively instead of invoking `jj op restore`.
+- Configuration loading covers `JJ_CONFIG`, user config files, and repo /
+  workspace config layers.
+
+### Added
+
+- `--version` / `-V`.
+- GitHub Actions build workflow for Linux x64, Windows x64, and macOS arm64.
+- `tests/smoke.sh` covering apply/pop/re-apply, eval insert-after, vendor
+  offline cache, conflict rollback, and error rollback.
+
 ## 0.1.0
 
 ### Added

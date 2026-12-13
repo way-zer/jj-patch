@@ -1,6 +1,6 @@
 [package]
 name = "jjpatch"
-version = "0.1.0"
+version = "0.2.0"
 description = "A patch/vendor pipeline on top of Jujutsu (jj)"
 repository = "https://github.com/way-zer/jj-patch"
 edition = "2021"
@@ -9,3 +9,17 @@ rust-version = "1.100.1"
 [dependencies]
 jj-lib = "0.48.0"
 futures = "0.3.32"
+gix = { version = "0.90.0", default-features = false, features = [
+    "attributes",
+    "auto-chain-error",
+    "blob-diff",
+    "blocking-http-transport-reqwest-rust-tls",
+    "blocking-network-client",
+    "index",
+    "max-performance",
+    "revision",
+    "sha1",
+    "sha256",
+] }
+bstr = "1.14.0"
+jiff = "1.1.1"

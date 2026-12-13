@@ -1,20 +1,50 @@
+mod patch;
+mod vendor;
+
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
 
-const BASIC_TEMPLATE: &str = r#"commit_id ++ " " ++ change_id ++ " " ++ empty ++ " " ++ parents.map(|c| c.commit_id()).join(" ") ++ "\n""#;
+use futures::executor::block_on;
+use futures::AsyncReadExt as _;
+use futures::StreamExt as _;
+
+use jj_lib::backend::{CommitId, TreeValue};
+use jj_lib::commit::Commit;
+use jj_lib::config::{ConfigResolutionContext, ConfigSource, StackedConfig};
+use jj_lib::default_backend_factories::default_backend_factories;
+use jj_lib::default_backend_factories::default_working_copy_factories;
+use jj_lib::default_backend_factories::default_workspace_loader_factory;
+use jj_lib::gitignore::GitIgnoreFile;
+use jj_lib::matchers::EverythingMatcher;
+use jj_lib::matchers::NothingMatcher;
+use jj_lib::merged_tree::MergedTree;
+use jj_lib::repo::ReadonlyRepo;
+use jj_lib::repo::Repo;
+use jj_lib::repo_path::RepoPath;
+use jj_lib::fileset::FilesetAliasesMap;
+use jj_lib::id_prefix::IdPrefixContext;
+use jj_lib::object_id::ObjectId as _;
+use jj_lib::revset::RevsetAliasesMap;
+use jj_lib::revset::RevsetDiagnostics;
+use jj_lib::revset::RevsetExtensions;
+use jj_lib::revset::RevsetParseContext;
+use jj_lib::revset::RevsetWorkspaceContext;
+use jj_lib::revset::SymbolResolver;
+use jj_lib::settings::UserSettings;
+use jj_lib::store::Store;
+use jj_lib::transaction::Transaction;
+use jj_lib::ui_path::RepoPathUiConverter;
+use jj_lib::workspace::WorkingCopyFreshness;
+use jj_lib::workspace::Workspace;
+use jj_lib::working_copy::SnapshotOptions;
+
+const BASIC_HELP: &str = "usage:\n  jjpatch apply [--series <path>] [--base <rev>]\n  jjpatch pop [--series <path>]\n  jjpatch status [--series <path>]\n  jjpatch eval '<directive>'\n  jjpatch vendor <dir> <repo[@<rev>]>\n  jjpatch exec <shell command...>";
 
 type Result<T> = std::result::Result<T, String>;
-
-#[derive(Debug, Clone)]
-struct CommitInfo {
-    commit_id: String,
-    change_id: String,
-    empty: bool,
-    parents: Vec<String>,
-}
 
 #[derive(Debug, Clone)]
 enum EntryKind {
@@ -37,121 +67,21 @@ struct Entry {
     kind: EntryKind,
 }
 
-struct Ctx {
-    root: PathBuf,
-}
-
-impl Ctx {
-    fn jj_bytes(&self, args: &[&str], ignore_working_copy: bool) -> Result<Vec<u8>> {
-        let mut cmd = Command::new("jj");
-        if ignore_working_copy {
-            cmd.arg("--ignore-working-copy");
-        }
-        cmd.args(args).current_dir(&self.root);
-        let output = cmd
-            .output()
-            .map_err(|e| format!("failed to run jj: {e}"))?;
-        if !output.status.success() {
-            return Err(format!(
-                "jj {} failed:\n{}",
-                args.join(" "),
-                String::from_utf8_lossy(&output.stderr).trim()
-            ));
-        }
-        Ok(output.stdout)
-    }
-
-    fn jj_string(&self, args: &[&str], ignore_working_copy: bool) -> Result<String> {
-        let bytes = self.jj_bytes(args, ignore_working_copy)?;
-        Ok(String::from_utf8_lossy(&bytes).to_string())
-    }
-
-    fn get_basic(&self, rev: &str, ignore_working_copy: bool) -> Result<CommitInfo> {
-        let raw = self.jj_string(
-            &[
-                "log",
-                "--no-graph",
-                "-r",
-                rev,
-                "-T",
-                BASIC_TEMPLATE,
-            ],
-            ignore_working_copy,
-        )?;
-        let first_line = raw
-            .lines()
-            .find(|l| !l.trim().is_empty())
-            .ok_or_else(|| format!("could not resolve revision '{rev}'"))?;
-        let parts: Vec<&str> = first_line.split_whitespace().collect();
-        if parts.len() < 3 {
-            return Err(format!("unexpected jj log output: {first_line:?}"));
-        }
-        let commit_id = parts[0].to_string();
-        let change_id = parts[1].to_string();
-        let empty = match parts[2] {
-            "true" => true,
-            "false" => false,
-            other => return Err(format!("unexpected empty value from jj: {other}")),
-        };
-        let parents = parts[3..].iter().map(|s| s.to_string()).collect();
-        Ok(CommitInfo {
-            commit_id,
-            change_id,
-            empty,
-            parents,
-        })
-    }
-
-    fn get_desc(&self, rev: &str, ignore_working_copy: bool) -> Result<String> {
-        let raw = self.jj_string(
-            &[
-                "log",
-                "--no-graph",
-                "-r",
-                rev,
-                "-T",
-                "description.first_line()",
-            ],
-            ignore_working_copy,
-        )?;
-        Ok(raw.trim_end_matches(['\n', '\r']).to_string())
-    }
-
-    fn resolve_rev(&self, rev: &str) -> Result<String> {
-        let raw = self.jj_string(
-            &["log", "--no-graph", "-r", rev, "-T", "commit_id"],
-            false,
-        )?;
-        let lines: Vec<&str> = raw
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .collect();
-        if lines.len() != 1 {
-            return Err(format!(
-                "revision '{rev}' resolved to {} commits (expected exactly 1)",
-                lines.len()
-            ));
-        }
-        Ok(lines[0].to_string())
-    }
-}
+// ---------------------------------------------------------------------------
+// Entry points
+// ---------------------------------------------------------------------------
 
 fn main() {
-    if let Err(err) = run() {
+    if let Err(err) = block_on(run()) {
         eprintln!("jjpatch: {err}");
         std::process::exit(1);
     }
 }
 
-fn usage() -> String {
-    "usage:\n  jjpatch apply [--series <path>] [--base <rev>]\n  jjpatch pop [--series <path>]\n  jjpatch status [--series <path>]\n  jjpatch eval '<directive>'\n  jjpatch vendor <dir> <repo[@<rev>]>\n  jjpatch exec <shell command...>".to_string()
-}
-
-fn run() -> Result<()> {
+async fn run() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
-        println!("{}", usage());
+        println!("{BASIC_HELP}");
         return Ok(());
     }
     if args[0] == "-V" || args[0] == "--version" {
@@ -159,51 +89,42 @@ fn run() -> Result<()> {
         return Ok(());
     }
     let command = args[0].as_str();
+
     if command == "eval" || command == "vendor" || command == "exec" {
         if args.iter().skip(1).any(|a| a == "-h" || a == "--help") {
-            println!("{}", usage());
+            println!("{BASIC_HELP}");
             return Ok(());
         }
-        let root_raw = Command::new("jj")
-            .arg("root")
-            .output()
-            .map_err(|e| format!("failed to run jj: {e}"))?;
-        if !root_raw.status.success() {
-            return Err(format!(
-                "not inside a jj repository: {}",
-                String::from_utf8_lossy(&root_raw.stderr).trim()
-            ));
-        }
-        let root = PathBuf::from(String::from_utf8_lossy(&root_raw.stdout).trim());
-        let ctx = Ctx { root };
-        if command == "eval" {
-            if args.len() < 2 {
-                return Err(format!("usage: jjpatch eval '<directive>'\n{}", usage()));
+        let directive = match command {
+            "eval" => {
+                if args.len() < 2 {
+                    return Err(format!("usage: jjpatch eval '<directive>'\n{BASIC_HELP}"));
+                }
+                args[1..].join(" ")
             }
-            let directive = args[1..].join(" ");
-            return cmd_eval(&ctx, &directive);
-        }
-        if command == "vendor" {
-            if args.len() != 3 {
-                return Err(format!(
-                    "usage: jjpatch vendor <dir> <repo[@<rev>]>\n{}",
-                    usage()
-                ));
+            "vendor" => {
+                if args.len() != 3 {
+                    return Err(format!(
+                        "usage: jjpatch vendor <dir> <repo[@<rev>]>\n{BASIC_HELP}"
+                    ));
+                }
+                format!("[VENDOR] {} {}", args[1], args[2])
             }
-            let directive = format!("[VENDOR] {} {}", args[1], args[2]);
-            return cmd_eval(&ctx, &directive);
-        } else {
-            if args.len() < 2 {
-                return Err(format!(
-                    "usage: jjpatch exec <shell command...>\n{}",
-                    usage()
-                ));
+            "exec" => {
+                if args.len() < 2 {
+                    return Err(format!(
+                        "usage: jjpatch exec <shell command...>\n{BASIC_HELP}"
+                    ));
+                }
+                format!("[EXEC] {}", args[1..].join(" "))
             }
-            let shell_cmd = args[1..].join(" ");
-            let directive = format!("[EXEC] {shell_cmd}");
-            return cmd_eval(&ctx, &directive);
-        }
+            _ => unreachable!(),
+        };
+        let entry = parse_directive(&directive)?;
+        let mut app = App::open().await?;
+        return eval_entry(&mut app, &entry).await;
     }
+
     let mut series_opt: Option<String> = None;
     let mut base_opt: Option<String> = None;
     let mut i = 1;
@@ -226,94 +147,1049 @@ fn run() -> Result<()> {
                 );
             }
             "-h" | "--help" => {
-                println!("{}", usage());
+                println!("{BASIC_HELP}");
                 return Ok(());
             }
-            other => return Err(format!("unknown argument: {other}\n{}", usage())),
+            other => return Err(format!("unknown argument: {other}\n{BASIC_HELP}")),
         }
         i += 1;
     }
 
-    let root_raw = Command::new("jj")
-        .arg("root")
-        .output()
-        .map_err(|e| format!("failed to run jj: {e}"))?;
-    if !root_raw.status.success() {
-        return Err(format!(
-            "not inside a jj repository: {}",
-            String::from_utf8_lossy(&root_raw.stderr).trim()
-        ));
-    }
-    let root = PathBuf::from(String::from_utf8_lossy(&root_raw.stdout).trim());
-    let ctx = Ctx { root };
-
+    let mut app = App::open().await?;
     match command {
-        "apply" => cmd_apply(&ctx, series_opt.as_deref(), base_opt.as_deref()),
-        "pop" => cmd_pop(&ctx, series_opt.as_deref()),
-        "status" => cmd_status(&ctx, series_opt.as_deref()),
-        other => Err(format!("unknown command: {other}\n{}", usage())),
+        "apply" => cmd_apply(&mut app, series_opt.as_deref(), base_opt.as_deref()).await,
+        "pop" => cmd_pop(&mut app, series_opt.as_deref()).await,
+        "status" => cmd_status(&mut app, series_opt.as_deref()).await,
+        other => Err(format!("unknown command: {other}\n{BASIC_HELP}")),
     }
 }
 
-fn cmd_eval(ctx: &Ctx, directive: &str) -> Result<()> {
-    let entry = parse_directive(directive)?;
-    eval_entry(ctx, &entry)
+// ---------------------------------------------------------------------------
+// Config / workspace loading (native jj-lib, no `jj` subprocess)
+// ---------------------------------------------------------------------------
+
+fn home_dir() -> Option<PathBuf> {
+    env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
 }
 
-// Evaluate one series directive into its own jj commit on top of the current
-// working copy. If @ is an ordinary empty working-copy commit, reuse it;
-// otherwise create a new empty child commit first.
-fn eval_entry(ctx: &Ctx, entry: &Entry) -> Result<()> {
-    let at = ctx.get_basic("@", false)?;
-    let at_desc = ctx.get_desc("@", true)?;
-    let base_op = ctx
-        .jj_string(
-            &["op", "log", "--no-graph", "--limit", "1", "-T", "id"],
-            true,
-        )?
-        .trim()
-        .to_string();
-    let result = (|| -> Result<()> {
-        let reuse_current = at.empty && at.parents.len() == 1 && !is_marker(&at_desc);
-        if !reuse_current {
-            let parent = at.commit_id.clone();
-            ctx.jj_string(&["new", "--insert-after", &parent], false)?;
+fn platform_config_dir() -> Option<PathBuf> {
+    if let Some(v) = env::var_os("XDG_CONFIG_HOME") {
+        if !v.is_empty() {
+            return Some(PathBuf::from(v));
         }
-        apply_entry(ctx, &ctx.root, entry)?;
-        ctx.jj_string(&["describe", "-m", &entry.line], false)?;
+    }
+    #[cfg(windows)]
+    if let Some(v) = env::var_os("APPDATA") {
+        if !v.is_empty() {
+            return Some(PathBuf::from(v));
+        }
+    }
+    home_dir().map(|h| h.join(".config"))
+}
+
+fn load_config_file(config: &mut StackedConfig, source: ConfigSource, path: &Path) -> Result<()> {
+    if path.is_dir() {
+        config
+            .load_dir(source, path)
+            .map_err(|e| format!("load config dir {}: {e}", path.display()))
+    } else if path.is_file() {
+        config
+            .load_file(source, path)
+            .map_err(|e| format!("load config {}: {e}", path.display()))
+    } else {
         Ok(())
-    })();
+    }
+}
+
+fn load_secure_config(
+    config: &mut StackedConfig,
+    source: ConfigSource,
+    id_file: &Path,
+    root_subdir: &Path,
+    file_name: &str,
+    legacy_file: &Path,
+) -> Result<()> {
+    if let Ok(id) = fs::read_to_string(id_file) {
+        let id = id.trim();
+        if !id.is_empty()
+            && id.len() <= 64
+            && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            let path = root_subdir.join(id).join(file_name);
+            if path.is_file() {
+                return load_config_file(config, source, &path);
+            }
+        }
+    }
+    if legacy_file.is_file() {
+        return load_config_file(config, source, legacy_file);
+    }
+    Ok(())
+}
+
+fn load_settings(root: &Path, repo_dir: &Path) -> Result<UserSettings> {
+    let mut config = StackedConfig::with_defaults();
+    let jj_config_env = env::var_os("JJ_CONFIG");
+    let cfg_dir = platform_config_dir();
+    let root_config_dir = cfg_dir
+        .as_ref()
+        .map(|d| d.join("jj"))
+        .or_else(|| home_dir().map(|h| h.join(".config").join("jj")));
+
+    if jj_config_env.is_none() {
+        #[cfg(unix)]
+        {
+            load_config_file(&mut config, ConfigSource::System, Path::new("/etc/jj/config.toml"))?;
+            load_config_file(&mut config, ConfigSource::System, Path::new("/etc/jj/conf.d"))?;
+        }
+    }
+
+    if let Some(paths) = jj_config_env {
+        for p in env::split_paths(&paths) {
+            if p.as_os_str().is_empty() {
+                continue;
+            }
+            if !p.exists() {
+                return Err(format!("JJ_CONFIG path does not exist: {}", p.display()));
+            }
+            load_config_file(&mut config, ConfigSource::User, &p)?;
+        }
+    } else {
+        if let Some(home) = home_dir() {
+            let legacy = home.join(".jjconfig.toml");
+            if legacy.is_file() {
+                load_config_file(&mut config, ConfigSource::User, &legacy)?;
+            }
+        }
+        if let Some(cfg) = &cfg_dir {
+            load_config_file(&mut config, ConfigSource::User, &cfg.join("jj").join("config.toml"))?;
+            load_config_file(&mut config, ConfigSource::User, &cfg.join("jj").join("conf.d"))?;
+        }
+    }
+
+    if let Some(root_cfg) = &root_config_dir {
+        load_secure_config(
+            &mut config,
+            ConfigSource::Repo,
+            &repo_dir.join("config-id"),
+            &root_cfg.join("repos"),
+            "config.toml",
+            &repo_dir.join("config.toml"),
+        )?;
+        load_secure_config(
+            &mut config,
+            ConfigSource::Workspace,
+            &root.join(".jj").join("workspace-config-id"),
+            &root_cfg.join("workspaces"),
+            "config.toml",
+            &root.join(".jj").join("workspace-config.toml"),
+        )?;
+    }
+
+    let env_map: HashMap<String, String> = env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .collect();
+    let commit_backend = fs::read_to_string(repo_dir.join("store").join("type"))
+        .ok()
+        .map(|s| s.trim().to_string());
+    let home = home_dir();
+    let context = ConfigResolutionContext {
+        home_dir: home.as_deref(),
+        repo_path: Some(repo_dir),
+        workspace_path: Some(root),
+        commit_backend_name: commit_backend.as_deref(),
+        command: None,
+        hostname: "",
+        environment: &env_map,
+    };
+    let resolved = jj_lib::config::resolve(&config, &context)
+        .map_err(|e| format!("resolve jj config: {e}"))?;
+    UserSettings::from_config_and_home_dir(resolved, home)
+        .map_err(|e| format!("load jj user settings: {e}"))
+}
+
+fn discover_workspace_root() -> Result<PathBuf> {
+    let cwd = env::current_dir().map_err(|e| format!("determine current directory: {e}"))?;
+    let mut dir = cwd.as_path();
+    loop {
+        if dir.join(".jj").exists() {
+            return Ok(dir.to_path_buf());
+        }
+        match dir.parent() {
+            Some(parent) => dir = parent,
+            None => break,
+        }
+    }
+    Err("not inside a jj repository".to_string())
+}
+
+// ---------------------------------------------------------------------------
+// App: repository + working copy operations via jj-lib
+// ---------------------------------------------------------------------------
+
+struct App {
+    root: PathBuf,
+    workspace: Workspace,
+    repo: Arc<ReadonlyRepo>,
+}
+
+impl App {
+    async fn open() -> Result<App> {
+        let root = discover_workspace_root()?;
+        let repo_dir = root.join(".jj").join("repo");
+        let settings = load_settings(&root, &repo_dir)?;
+        let loader = default_workspace_loader_factory()
+            .create(&root)
+            .map_err(|e| format!("load jj workspace: {e}"))?;
+        let workspace = loader
+            .load(
+                &settings,
+                &default_backend_factories(),
+                &default_working_copy_factories(),
+            )
+            .map_err(|e| format!("load jj workspace: {e}"))?;
+        let repo = workspace
+            .load_at_head()
+            .await
+            .map_err(|e| format!("load jj repo: {e}"))?;
+        Ok(App {
+            root,
+            workspace,
+            repo,
+        })
+    }
+
+    fn workspace_name(&self) -> jj_lib::ref_name::WorkspaceNameBuf {
+        self.workspace.workspace_name().to_owned()
+    }
+
+    async fn reload_head(&mut self) -> Result<()> {
+        self.repo = self
+            .workspace
+            .load_at_head()
+            .await
+            .map_err(|e| format!("load jj repo: {e}"))?;
+        Ok(())
+    }
+
+    async fn wc_commit(&self) -> Result<Commit> {
+        let name = self.workspace_name();
+        let id = self
+            .repo
+            .view()
+            .get_wc_commit_id(&name)
+            .ok_or_else(|| "workspace has no working-copy commit".to_string())?
+            .clone();
+        self.repo
+            .store()
+            .get_commit_async(&id)
+            .await
+            .map_err(|e| format!("read working-copy commit: {e}"))
+    }
+
+    /// Snapshots the working copy into `@`. Commits a jj operation only if
+    /// the tree changed.
+    async fn snapshot(&mut self) -> Result<()> {
+        let name = self.workspace_name();
+        self.reload_head().await?;
+        let repo = self.repo.clone();
+        let wc_id = repo
+            .view()
+            .get_wc_commit_id(&name)
+            .cloned()
+            .ok_or_else(|| "workspace has no working-copy commit".to_string())?;
+        let wc_commit = repo
+            .store()
+            .get_commit_async(&wc_id)
+            .await
+            .map_err(|e| format!("read working-copy commit: {e}"))?;
+        let mut locked_ws = self
+            .workspace
+            .start_working_copy_mutation()
+            .await
+            .map_err(|e| format!("lock working copy: {e}"))?;
+        match WorkingCopyFreshness::check_stale(
+            locked_ws.locked_wc(),
+            &wc_commit,
+            &repo,
+        )
+        .await
+        .map_err(|e| format!("check working copy freshness: {e}"))?
+        {
+            WorkingCopyFreshness::Fresh => {}
+            WorkingCopyFreshness::Updated(_) => {
+                return Err("working copy operation is newer than repository; run jj first".to_string());
+            }
+            WorkingCopyFreshness::WorkingCopyStale => {
+                return Err("working copy is stale; run jj first".to_string());
+            }
+            WorkingCopyFreshness::SiblingOperation => {
+                return Err("working copy operation is a sibling of repository head; run jj first".to_string());
+            }
+        }
+        let base_ignores = GitIgnoreFile::empty();
+        let everything = EverythingMatcher;
+        let nothing = NothingMatcher;
+        let options = SnapshotOptions {
+            base_ignores,
+            progress: None,
+            start_tracking_matcher: &everything,
+            force_tracking_matcher: &nothing,
+            max_new_file_size: u64::MAX,
+        };
+        let (new_tree, _stats) = locked_ws
+            .locked_wc()
+            .snapshot(&options)
+            .await
+            .map_err(|e| format!("snapshot working copy: {e}"))?;
+        if new_tree.tree_ids_and_labels() != wc_commit.tree().tree_ids_and_labels() {
+            let mut tx = repo.start_transaction();
+            let new_wc = tx
+                .repo_mut()
+                .rewrite_commit(&wc_commit)
+                .await
+                .set_tree(new_tree)
+                .write()
+                .await
+                .map_err(|e| format!("snapshot commit: {e}"))?;
+            tx.repo_mut()
+                .set_wc_commit(name.clone(), new_wc.id().clone())
+                .map_err(|e| format!("set working-copy commit: {e}"))?;
+            tx.repo_mut()
+                .rebase_descendants()
+                .await
+                .map_err(|e| format!("rebase descendants: {e}"))?;
+            let new_repo = tx
+                .commit("jjpatch: snapshot working copy")
+                .await
+                .map_err(|e| format!("commit snapshot operation: {e}"))?;
+            locked_ws
+                .finish(new_repo.op_id().clone())
+                .await
+                .map_err(|e| format!("finish working-copy snapshot: {e}"))?;
+            self.repo = new_repo;
+        } else {
+            locked_ws
+                .finish(repo.op_id().clone())
+                .await
+                .map_err(|e| format!("finish working-copy snapshot: {e}"))?;
+            self.repo = repo;
+        }
+        Ok(())
+    }
+
+    /// Updates the working copy and app state after a transaction that
+    /// changed this workspace's working-copy commit.
+    async fn after_tx(
+        &mut self,
+        tx: Transaction,
+        description: &str,
+        old_wc: &Commit,
+        new_wc_id: CommitId,
+    ) -> Result<Arc<ReadonlyRepo>> {
+        let new_repo = tx
+            .commit(description)
+            .await
+            .map_err(|e| format!("commit jj operation: {e}"))?;
+        let new_wc = new_repo
+            .store()
+            .get_commit_async(&new_wc_id)
+            .await
+            .map_err(|e| format!("read new working-copy commit: {e}"))?;
+        self.workspace
+            .check_out(
+                new_repo.op_id().clone(),
+                Some(&old_wc.tree()),
+                &new_wc,
+            )
+            .await
+            .map_err(|e| format!("check out working copy: {e}"))?;
+        self.repo = new_repo.clone();
+        Ok(new_repo)
+    }
+
+    /// Creates a new empty working-copy commit on top of `parent_id` and
+    /// checks out its tree (`jj new <parent>`).
+    async fn new_commit_on(&mut self, parent_id: &CommitId) -> Result<Commit> {
+        let name = self.workspace_name();
+        let repo = self.repo.clone();
+        let parent = repo
+            .store()
+            .get_commit_async(parent_id)
+            .await
+            .map_err(|e| format!("read parent commit: {e}"))?;
+        let old_wc = self.wc_commit().await?;
+        let mut tx = repo.start_transaction();
+        let new_commit = tx
+            .repo_mut()
+            .new_commit(vec![parent_id.clone()], parent.tree())
+            .write()
+            .await
+            .map_err(|e| format!("create commit: {e}"))?;
+        tx.repo_mut()
+            .edit(name, &new_commit)
+            .await
+            .map_err(|e| format!("set working-copy commit: {e}"))?;
+        tx.repo_mut()
+            .rebase_descendants()
+            .await
+            .map_err(|e| format!("rebase descendants: {e}"))?;
+        self.after_tx(tx, "jjpatch: new commit", &old_wc, new_commit.id().clone())
+            .await?;
+        Ok(new_commit)
+    }
+
+    /// Creates a new empty working-copy commit inserted after `@`, moving the
+    /// current `@`'s children onto the new commit (`jj new --insert-after @`).
+    async fn insert_after_wc(&mut self) -> Result<Commit> {
+        let name = self.workspace_name();
+        let repo = self.repo.clone();
+        let old_wc = self.wc_commit().await?;
+        let old_wc_id = old_wc.id().clone();
+        let children_expr = jj_lib::revset::RevsetExpression::commit(old_wc_id.clone()).children();
+        let revset = children_expr
+            .evaluate(repo.as_ref())
+            .map_err(|e| format!("find children of working copy: {e}"))?;
+        let mut children = Vec::new();
+        let mut stream = revset.stream();
+        while let Some(id) = stream.next().await {
+            children.push(id.map_err(|e| format!("find children of working copy: {e}"))?);
+        }
+        let mut tx = repo.start_transaction();
+        let new_commit = tx
+            .repo_mut()
+            .new_commit(vec![old_wc_id.clone()], old_wc.tree())
+            .write()
+            .await
+            .map_err(|e| format!("create commit: {e}"))?;
+        for child_id in children {
+            let child = repo
+                .store()
+                .get_commit_async(&child_id)
+                .await
+                .map_err(|e| format!("read child commit: {e}"))?;
+            let mut new_parents: Vec<CommitId> = Vec::new();
+            for p in child.parent_ids() {
+                let np = if p == &old_wc_id {
+                    new_commit.id().clone()
+                } else {
+                    p.clone()
+                };
+                if !new_parents.contains(&np) {
+                    new_parents.push(np);
+                }
+            }
+            if !new_parents.contains(new_commit.id()) {
+                new_parents.push(new_commit.id().clone());
+            }
+            jj_lib::rewrite::rebase_commit(tx.repo_mut(), child, new_parents)
+                .await
+                .map_err(|e| format!("rebase child commit: {e}"))?;
+        }
+        tx.repo_mut()
+            .edit(name, &new_commit)
+            .await
+            .map_err(|e| format!("set working-copy commit: {e}"))?;
+        tx.repo_mut()
+            .rebase_descendants()
+            .await
+            .map_err(|e| format!("rebase descendants: {e}"))?;
+        self.after_tx(
+            tx,
+            "jjpatch: insert commit after working copy",
+            &old_wc,
+            new_commit.id().clone(),
+        )
+        .await?;
+        Ok(new_commit)
+    }
+
+    async fn describe_wc(&mut self, description: &str) -> Result<()> {
+        let name = self.workspace_name();
+        let repo = self.repo.clone();
+        let old_wc = self.wc_commit().await?;
+        let mut tx = repo.start_transaction();
+        let new_wc = tx
+            .repo_mut()
+            .rewrite_commit(&old_wc)
+            .await
+            .set_description(description)
+            .write()
+            .await
+            .map_err(|e| format!("describe commit: {e}"))?;
+        tx.repo_mut()
+            .set_wc_commit(name, new_wc.id().clone())
+            .map_err(|e| format!("set working-copy commit: {e}"))?;
+        tx.repo_mut()
+            .rebase_descendants()
+            .await
+            .map_err(|e| format!("rebase descendants: {e}"))?;
+        self.after_tx(tx, "jjpatch: describe", &old_wc, new_wc.id().clone())
+            .await?;
+        Ok(())
+    }
+
+    /// Restores the repository view to `target` and checks out the target
+    /// workspace commit. Equivalent to `jj op restore` for our purposes.
+    async fn rollback_to(&mut self, target: &Arc<ReadonlyRepo>) -> Result<()> {
+        let name = self.workspace_name();
+        let current = self
+            .workspace
+            .load_at_head()
+            .await
+            .map_err(|e| format!("load jj repo: {e}"))?;
+        let target_view = target.view().store_view().clone();
+        let mut tx = current.start_transaction();
+        tx.repo_mut().set_view(target_view);
+        let new_repo = tx
+            .commit("jjpatch: rollback")
+            .await
+            .map_err(|e| format!("commit rollback operation: {e}"))?;
+        let wc_id = target
+            .view()
+            .get_wc_commit_id(&name)
+            .cloned()
+            .ok_or_else(|| "target operation has no working-copy commit".to_string())?;
+        let wc_commit = target
+            .store()
+            .get_commit_async(&wc_id)
+            .await
+            .map_err(|e| format!("read target working-copy commit: {e}"))?;
+        self.workspace
+            .check_out(new_repo.op_id().clone(), None, &wc_commit)
+            .await
+            .map_err(|e| format!("check out rollback target: {e}"))?;
+        self.repo = new_repo;
+        Ok(())
+    }
+
+    async fn hide_commits(&mut self, commit_ids: &[CommitId]) -> Result<()> {
+        let repo = self.repo.clone();
+        let mut tx = repo.start_transaction();
+        for id in commit_ids {
+            tx.repo_mut().remove_head(id);
+        }
+        self.repo = tx
+            .commit("jjpatch: hide pipeline commits")
+            .await
+            .map_err(|e| format!("commit hide operation: {e}"))?;
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------------
+
+async fn eval_entry(app: &mut App, entry: &Entry) -> Result<()> {
+    app.snapshot().await?;
+    let rollback = app.repo.clone();
+    let result: Result<()> = async {
+        let at = app.wc_commit().await?;
+        let desc = first_line(at.description()).to_string();
+        let empty = at
+            .is_empty(app.repo.index())
+            .await
+            .map_err(|e| format!("check if commit is empty: {e}"))?;
+        let reuse_current = empty && at.parent_ids().len() == 1 && !is_marker(&desc);
+        if !reuse_current {
+            app.insert_after_wc().await?;
+        }
+        apply_entry(app, &app.root.clone(), entry).await?;
+        app.snapshot().await?;
+        app.describe_wc(&entry.line).await?;
+        Ok(())
+    }
+    .await;
     match result {
         Ok(()) => {
-            let info = ctx.get_basic("@", true)?;
-            println!("created {} (change {})", entry.line, info.change_id);
+            let info = app.wc_commit().await?;
+            println!(
+                "created {} (change {})",
+                entry.line,
+                info.change_id().reverse_hex()
+            );
             Ok(())
         }
-        Err(err) => match ctx.jj_string(&["op", "restore", &base_op], false) {
-            Ok(_) => Err(format!("{err}\nrolled back to operation {base_op}")),
-            Err(rb) => Err(format!("{err}\nrollback to operation {base_op} failed: {rb}")),
+        Err(err) => match app.rollback_to(&rollback).await {
+            Ok(()) => Err(format!(
+                "{err}\nrolled back to operation {}",
+                rollback.op_id().hex()
+            )),
+            Err(rb) => Err(format!(
+                "{err}\nrollback to operation {} failed: {rb}",
+                rollback.op_id().hex()
+            )),
         },
     }
 }
 
-fn discover_series(ctx: &Ctx, opt: Option<&str>) -> Result<PathBuf> {
+async fn cmd_apply(
+    app: &mut App,
+    series_opt: Option<&str>,
+    base_opt: Option<&str>,
+) -> Result<()> {
+    let series_path = discover_series(&app.root, series_opt)?;
+    let series_text = fs::read_to_string(&series_path)
+        .map_err(|e| format!("read {}: {e}", series_path.display()))?;
+    let entries = parse_series(&series_text)?;
+    if entries.is_empty() {
+        return Err("series contains no directives".to_string());
+    }
+
+    app.snapshot().await?;
+    let initial_at = app.wc_commit().await?;
+    let initial_desc = first_line(initial_at.description()).to_string();
+    if is_marker(&initial_desc) {
+        return Err(
+            "working copy @ is already a pipeline commit; run `jjpatch pop` first or pass --base"
+                .to_string(),
+        );
+    }
+    let rollback = app.repo.clone();
+
+    let result = apply_entries(app, &series_path, &entries, base_opt, &initial_at).await;
+    match result {
+        Ok(()) => Ok(()),
+        Err(err) => match app.rollback_to(&rollback).await {
+            Ok(()) => Err(format!(
+                "{err}\napply failed; rolled back to operation {}",
+                rollback.op_id().hex()
+            )),
+            Err(rollback_err) => Err(format!(
+                "{err}\nrollback to operation {} failed: {rollback_err}",
+                rollback.op_id().hex()
+            )),
+        },
+    }
+}
+
+async fn apply_entries(
+    app: &mut App,
+    series_path: &Path,
+    entries: &[Entry],
+    base_opt: Option<&str>,
+    initial_at: &Commit,
+) -> Result<()> {
+    let initial_empty = initial_at
+        .is_empty(app.repo.index())
+        .await
+        .map_err(|e| format!("check if commit is empty: {e}"))?;
+    let base_commit = if let Some(rev) = base_opt {
+        resolve_single_rev(app, rev).await?
+    } else if initial_empty && initial_at.parent_ids().len() == 1 {
+        initial_at.parent_ids()[0].clone()
+    } else {
+        initial_at.id().clone()
+    };
+
+    let at = app.wc_commit().await?;
+    let at_empty = at
+        .is_empty(app.repo.index())
+        .await
+        .map_err(|e| format!("check if commit is empty: {e}"))?;
+    let is_empty_child = at_empty
+        && at.parent_ids().len() == 1
+        && at.parent_ids()[0] == base_commit;
+    if !is_empty_child {
+        app.new_commit_on(&base_commit).await?;
+    }
+    let wc = app.wc_commit().await?;
+    let wc_empty = wc
+        .is_empty(app.repo.index())
+        .await
+        .map_err(|e| format!("check if commit is empty: {e}"))?;
+    if !(wc_empty && wc.parent_ids().len() == 1 && wc.parent_ids()[0] == base_commit) {
+        return Err("failed to prepare an empty working-copy commit on top of the base".to_string());
+    }
+
+    let series_dir = series_path
+        .parent()
+        .ok_or_else(|| "series file has no parent directory".to_string())?;
+    for (idx, entry) in entries.iter().enumerate() {
+        if idx > 0 {
+            let cur = app.wc_commit().await?;
+            let cur_id = cur.id().clone();
+            app.new_commit_on(&cur_id).await?;
+        }
+        apply_entry(app, series_dir, entry).await?;
+        app.snapshot().await?;
+        app.describe_wc(&entry.line).await?;
+    }
+    println!(
+        "applied {} series entries on top of {}; working copy is the final pipeline commit",
+        entries.len(),
+        base_commit.hex()
+    );
+    Ok(())
+}
+
+async fn apply_entry(app: &App, series_dir: &Path, entry: &Entry) -> Result<()> {
+    match &entry.kind {
+        EntryKind::Vendor { dir, repo, rev } => {
+            vendor::vendor_into(&app.root, dir, repo, rev.as_deref())
+        }
+        EntryKind::Exec { cmd } => {
+            #[cfg(windows)]
+            let mut command = {
+                let mut c = Command::new("cmd");
+                c.args(["/C", cmd]);
+                c
+            };
+            #[cfg(not(windows))]
+            let mut command = {
+                let mut c = Command::new("sh");
+                c.args(["-c", cmd]);
+                c
+            };
+            let status = command
+                .current_dir(&app.root)
+                .status()
+                .map_err(|e| format!("failed to run EXEC command {cmd:?}: {e}"))?;
+            if !status.success() {
+                return Err(format!("EXEC command failed with {status}: {cmd}"));
+            }
+            Ok(())
+        }
+        EntryKind::Patch { path } => {
+            let patch_path = safe_join(series_dir, path)?;
+            if !patch_path.is_file() {
+                return Err(format!("patch file not found: {}", patch_path.display()));
+            }
+            let bytes = fs::read(&patch_path)
+                .map_err(|e| format!("read patch {}: {e}", patch_path.display()))?;
+            let parsed = patch::parse_patch(&bytes)
+                .map_err(|e| format!("patch does not apply cleanly: {}: {e}", patch_path.display()))?;
+            patch::apply_patch(&app.root, &parsed)
+                .map_err(|e| format!("patch does not apply cleanly: {}: {e}", patch_path.display()))
+        }
+    }
+}
+
+async fn cmd_pop(app: &mut App, series_opt: Option<&str>) -> Result<()> {
+    let series_path = discover_series(&app.root, series_opt)?;
+    let original = fs::read_to_string(&series_path)
+        .map_err(|e| format!("read {}: {e}", series_path.display()))?;
+    let original_entries = parse_series(&original)?;
+
+    app.snapshot().await?;
+    let at = app.wc_commit().await?;
+    let at_desc = first_line(at.description()).to_string();
+    if !is_marker(&at_desc) {
+        return Err("working copy @ is not a pipeline commit; nothing to pop".to_string());
+    }
+
+    let repo = app.repo.clone();
+    let mut chain_tip_to_base: Vec<(Commit, String)> = Vec::new();
+    let mut cur = at;
+    let base_commit;
+    loop {
+        let cur_desc = first_line(cur.description()).to_string();
+        if !is_marker(&cur_desc) {
+            return Err("internal error: chain walk lost marker".to_string());
+        }
+        if cur.parent_ids().len() != 1 {
+            return Err(format!(
+                "pipeline commit {} must have exactly one parent",
+                cur.id().hex()
+            ));
+        }
+        let parent_id = cur.parent_ids()[0].clone();
+        chain_tip_to_base.push((cur, cur_desc));
+        let parent = repo
+            .store()
+            .get_commit_async(&parent_id)
+            .await
+            .map_err(|e| format!("read pipeline commit: {e}"))?;
+        if is_marker(first_line(parent.description())) {
+            cur = parent;
+        } else {
+            base_commit = parent;
+            break;
+        }
+    }
+    chain_tip_to_base.reverse();
+    let chain = chain_tip_to_base;
+
+    if original_entries.len() != chain.len() {
+        return Err(format!(
+            "series has {} directives but the applied chain has {} commits",
+            original_entries.len(),
+            chain.len()
+        ));
+    }
+
+    let mut new_lines = Vec::new();
+    let mut parsed_entries = Vec::new();
+    for (_, desc) in &chain {
+        let line = desc.trim().to_string();
+        let entry = parse_directive(&line)?;
+        new_lines.push(line);
+        parsed_entries.push(entry);
+    }
+
+    // Collect patch contents while the chain commits are still visible.
+    let series_dir = series_path
+        .parent()
+        .ok_or_else(|| "series file has no parent directory".to_string())?;
+    let mut patch_writes: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+    for ((commit, _), entry) in chain.iter().zip(parsed_entries.iter()) {
+        if let EntryKind::Patch { path } = &entry.kind {
+            let parent = repo
+                .store()
+                .get_commit_async(&commit.parent_ids()[0])
+                .await
+                .map_err(|e| format!("read parent commit: {e}"))?;
+            let diff = export_commit_diff(&repo.store(), &parent.tree(), &commit.tree()).await?;
+            let patch_path = safe_join(series_dir, path)?;
+            patch_writes.push((patch_path, diff));
+        }
+    }
+
+    // Move to a fresh empty commit on top of the base (also checks out the base
+    // tree, removing vendored/exec-generated files).
+    let base_id = base_commit.id().clone();
+    app.new_commit_on(&base_id).await?;
+
+    let commit_ids: Vec<CommitId> = chain.iter().map(|(c, _)| c.id().clone()).collect();
+    app.hide_commits(&commit_ids).await?;
+
+    for (path, bytes) in patch_writes {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("create {}: {e}", parent.display()))?;
+        }
+        fs::write(&path, bytes).map_err(|e| format!("write {}: {e}", path.display()))?;
+    }
+    let updated_series = replace_directive_lines(&original, &new_lines)?;
+    fs::write(&series_path, updated_series)
+        .map_err(|e| format!("write {}: {e}", series_path.display()))?;
+
+    println!(
+        "popped {} pipeline commits; working copy is a new empty commit on top of {}",
+        chain.len(),
+        base_id.hex()
+    );
+    Ok(())
+}
+
+async fn cmd_status(app: &mut App, series_opt: Option<&str>) -> Result<()> {
+    let series_path = discover_series(&app.root, series_opt)?;
+    let text = fs::read_to_string(&series_path)
+        .map_err(|e| format!("read {}: {e}", series_path.display()))?;
+    let entries = parse_series(&text)?;
+    app.snapshot().await?;
+    let at = app.wc_commit().await?;
+    let desc = first_line(at.description()).to_string();
+    let empty = at
+        .is_empty(app.repo.index())
+        .await
+        .map_err(|e| format!("check if commit is empty: {e}"))?;
+    println!("repo: {}", app.root.display());
+    println!(
+        "series: {} ({} directives)",
+        series_path.display(),
+        entries.len()
+    );
+    println!("@ commit: {}", at.id().hex());
+    println!("@ change: {}", at.change_id().reverse_hex());
+    println!("@ empty: {empty}");
+    println!("@ description: {desc}");
+    if is_marker(&desc) {
+        println!("state: applied (working copy is a pipeline commit)");
+    } else {
+        println!("state: base/clean");
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Revset resolution for --base
+// ---------------------------------------------------------------------------
+
+async fn resolve_single_rev(app: &App, rev: &str) -> Result<CommitId> {
+    let extensions = Arc::new(RevsetExtensions::new());
+    let aliases = RevsetAliasesMap::new();
+    let fileset_aliases = FilesetAliasesMap::new();
+    let ui_paths = RepoPathUiConverter::Fs {
+        cwd: app.root.clone(),
+        base: app.root.clone(),
+    };
+    let ws_name = app.workspace_name();
+    let ws_ctx = RevsetWorkspaceContext {
+        path_converter: &ui_paths,
+        workspace_name: &ws_name,
+    };
+    let now = jiff::Timestamp::now().to_zoned_datetime(jiff::tz::TimeZone::UTC);
+    let context = RevsetParseContext {
+        aliases_map: &aliases,
+        local_variables: HashMap::new(),
+        user_email: app.workspace.settings().user_email(),
+        current_time: now,
+        default_ignored_remote: None,
+        fileset_aliases_map: &fileset_aliases,
+        extensions: &extensions,
+        workspace: Some(ws_ctx),
+    };
+    let mut diagnostics = RevsetDiagnostics::new();
+    let expr = jj_lib::revset::parse(&mut diagnostics, rev, &context)
+        .map_err(|e| format!("invalid revision {rev:?}: {e}"))?;
+    let id_prefix_context = IdPrefixContext::new(extensions.clone());
+    let resolver = SymbolResolver::new(app.repo.as_ref(), &extensions.symbol_resolvers())
+        .with_id_prefix_context(&id_prefix_context);
+    let resolved = expr
+        .resolve_user_expression(app.repo.as_ref(), &resolver)
+        .await
+        .map_err(|e| format!("resolve revision {rev:?}: {e}"))?;
+    let revset = resolved
+        .evaluate()
+        .map_err(|e| format!("evaluate revision {rev:?}: {e}"))?;
+    let mut stream = revset.stream();
+    let mut ids = Vec::new();
+    while let Some(id) = stream.next().await {
+        ids.push(id.map_err(|e| format!("evaluate revision {rev:?}: {e}"))?);
+        if ids.len() > 10 {
+            break;
+        }
+    }
+    match ids.len() {
+        0 => Err(format!("revision {rev:?} resolved to no commits")),
+        1 => Ok(ids.pop().unwrap()),
+        n => {
+            if n > 10 {
+                Err(format!(
+                    "revision {rev:?} resolved to multiple commits (expected exactly 1)"
+                ))
+            } else {
+                Err(format!(
+                    "revision {rev:?} resolved to multiple commits (expected exactly 1)"
+                ))
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Patch export for pop
+// ---------------------------------------------------------------------------
+
+async fn read_store_file(
+    store: &Arc<Store>,
+    path: &RepoPath,
+    id: &jj_lib::backend::FileId,
+) -> Result<Vec<u8>> {
+    let mut reader = store
+        .read_file(path, id)
+        .await
+        .map_err(|e| format!("read blob {}: {e}", path.as_internal_file_string()))?;
+    let mut buf = Vec::new();
+    reader
+        .read_to_end(&mut buf)
+        .await
+        .map_err(|e| format!("read blob {}: {e}", path.as_internal_file_string()))?;
+    Ok(buf)
+}
+
+async fn tree_value_to_content(
+    store: &Arc<Store>,
+    path: &RepoPath,
+    value: &TreeValue,
+) -> Result<Option<(Vec<u8>, u32)>> {
+    match value {
+        TreeValue::File { id, executable, .. } => {
+            let bytes = read_store_file(store, path, id).await?;
+            let mode = if *executable { 0o100755 } else { 0o100644 };
+            Ok(Some((bytes, mode)))
+        }
+        TreeValue::Symlink(id) => {
+            let target = store
+                .read_symlink(path, id)
+                .await
+                .map_err(|e| format!("read symlink {}: {e}", path.as_internal_file_string()))?;
+            Ok(Some((target.into_bytes(), 0o120000)))
+        }
+        TreeValue::GitSubmodule(_) => Err(format!(
+            "submodule changes are not supported in patch export: {}",
+            path.as_internal_file_string()
+        )),
+        TreeValue::Tree(_) => Ok(None),
+    }
+}
+
+async fn export_commit_diff(
+    store: &Arc<Store>,
+    old_tree: &MergedTree,
+    new_tree: &MergedTree,
+) -> Result<Vec<u8>> {
+    let matcher = EverythingMatcher;
+    let mut stream = old_tree.diff(new_tree, &matcher);
+    let mut out = Vec::new();
+    while let Some(entry) = stream.next().await {
+        let values = entry
+            .values
+            .map_err(|e| format!("diff {}: {e}", entry.path.as_internal_file_string()))?;
+        let before = match values.before.as_resolved() {
+            Some(v) => v.clone(),
+            None => {
+                return Err(format!(
+                    "conflicted commit cannot be exported to a patch: {}",
+                    entry.path.as_internal_file_string()
+                ))
+            }
+        };
+        let after = match values.after.as_resolved() {
+            Some(v) => v.clone(),
+            None => {
+                return Err(format!(
+                    "conflicted commit cannot be exported to a patch: {}",
+                    entry.path.as_internal_file_string()
+                ))
+            }
+        };
+        let before_content = match &before {
+            Some(v) => tree_value_to_content(store, &entry.path, v).await?,
+            None => None,
+        };
+        let after_content = match &after {
+            Some(v) => tree_value_to_content(store, &entry.path, v).await?,
+            None => None,
+        };
+        let path = entry.path.as_internal_file_string().to_string();
+        let diff = patch::format_file_diff(
+            &path,
+            before_content.as_ref().map(|(b, m)| (b.as_slice(), *m)),
+            after_content.as_ref().map(|(b, m)| (b.as_slice(), *m)),
+        )?;
+        out.extend_from_slice(&diff);
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Series parsing and small utilities
+// ---------------------------------------------------------------------------
+
+fn discover_series(root: &Path, opt: Option<&str>) -> Result<PathBuf> {
     if let Some(p) = opt {
         let p = Path::new(p);
         let abs = if p.is_absolute() {
             p.to_path_buf()
         } else {
-            ctx.root.join(p)
+            root.join(p)
         };
         if !abs.is_file() {
             return Err(format!("series file not found: {}", abs.display()));
         }
         return Ok(abs);
     }
-    let root_series = ctx.root.join("series");
+    let root_series = root.join("series");
     if root_series.is_file() {
         return Ok(root_series);
     }
-    let patches = ctx.root.join("patches");
+    let patches = root.join("patches");
     let mut candidates = Vec::new();
     if patches.is_dir() {
         for entry in fs::read_dir(&patches).map_err(|e| format!("read {}: {e}", patches.display()))? {
@@ -331,8 +1207,8 @@ fn discover_series(ctx: &Ctx, opt: Option<&str>) -> Result<PathBuf> {
     match candidates.len() {
         0 => Err(format!(
             "no series file found (looked for {}/series and {}/patches/*/series)",
-            ctx.root.display(),
-            ctx.root.display()
+            root.display(),
+            root.display()
         )),
         1 => Ok(candidates.remove(0)),
         _ => Err(format!(
@@ -353,8 +1229,7 @@ fn parse_series(text: &str) -> Result<Vec<Entry>> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let entry = parse_directive(line)
-            .map_err(|e| format!("series line {}: {e}", idx + 1))?;
+        let entry = parse_directive(line).map_err(|e| format!("series line {}: {e}", idx + 1))?;
         entries.push(entry);
     }
     Ok(entries)
@@ -420,6 +1295,15 @@ fn split_repo_rev(spec: &str) -> (String, Option<String>) {
     (spec.to_string(), None)
 }
 
+fn first_line(desc: &str) -> &str {
+    desc.lines().next().unwrap_or("")
+}
+
+fn is_marker(desc: &str) -> bool {
+    let t = desc.trim();
+    t.starts_with("[VENDOR] ") || t.starts_with("[EXEC] ") || t.starts_with("[PATCH] ")
+}
+
 fn validate_relative_str(rel: &str) -> Result<()> {
     let p = Path::new(rel);
     if rel.trim().is_empty() || p.is_absolute() {
@@ -457,527 +1341,6 @@ fn safe_join(base: &Path, rel: &str) -> Result<PathBuf> {
     Ok(out)
 }
 
-fn is_marker(desc: &str) -> bool {
-    let t = desc.trim();
-    t.starts_with("[VENDOR] ") || t.starts_with("[EXEC] ") || t.starts_with("[PATCH] ")
-}
-
-fn cmd_apply(ctx: &Ctx, series_opt: Option<&str>, base_opt: Option<&str>) -> Result<()> {
-    let series_path = discover_series(ctx, series_opt)?;
-    let series_text =
-        fs::read_to_string(&series_path).map_err(|e| format!("read {}: {e}", series_path.display()))?;
-    let entries = parse_series(&series_text)?;
-    if entries.is_empty() {
-        return Err("series contains no directives".to_string());
-    }
-
-    // Snapshot the working copy first so the rollback point includes the
-    // user's current state (if any).
-    let initial_at = ctx.get_basic("@", false)?;
-    let initial_desc = ctx.get_desc("@", true)?;
-    if is_marker(&initial_desc) {
-        return Err(
-            "working copy @ is already a pipeline commit; run `jjpatch pop` first or pass --base"
-                .to_string(),
-        );
-    }
-    let base_op = ctx
-        .jj_string(
-            &["op", "log", "--no-graph", "--limit", "1", "-T", "id"],
-            true,
-        )?
-        .trim()
-        .to_string();
-
-    let result = apply_entries(ctx, &series_path, &entries, base_opt, &initial_at);
-    match result {
-        Ok(()) => Ok(()),
-        Err(err) => {
-            match ctx.jj_string(&["op", "restore", &base_op], false) {
-                Ok(_) => Err(format!("{err}\napply failed; rolled back to operation {base_op}")),
-                Err(rollback_err) => Err(format!(
-                    "{err}\nrollback to operation {base_op} failed: {rollback_err}"
-                )),
-            }
-        }
-    }
-}
-
-fn apply_entries(
-    ctx: &Ctx,
-    series_path: &Path,
-    entries: &[Entry],
-    base_opt: Option<&str>,
-    initial_at: &CommitInfo,
-) -> Result<()> {
-    let base_commit = if let Some(rev) = base_opt {
-        ctx.resolve_rev(rev)?
-    } else if initial_at.empty && initial_at.parents.len() == 1 {
-        initial_at.parents[0].clone()
-    } else {
-        initial_at.commit_id.clone()
-    };
-
-    // Ensure @ is an empty child of the chosen base.
-    let at = ctx.get_basic("@", false)?;
-    if !(at.empty && at.parents.len() == 1 && at.parents[0] == base_commit) {
-        ctx.jj_string(&["new", &base_commit], false)?;
-    }
-    let wc = ctx.get_basic("@", false)?;
-    if !(wc.empty && wc.parents.len() == 1 && wc.parents[0] == base_commit) {
-        return Err(
-            "failed to prepare an empty working-copy commit on top of the base".to_string(),
-        );
-    }
-
-    let series_dir = series_path
-        .parent()
-        .ok_or_else(|| "series file has no parent directory".to_string())?;
-    for (idx, entry) in entries.iter().enumerate() {
-        if idx > 0 {
-            ctx.jj_string(&["new"], false)?;
-        }
-        apply_entry(ctx, series_dir, entry)?;
-        ctx.jj_string(&["describe", "-m", &entry.line], false)?;
-    }
-
-    println!(
-        "applied {} series entries on top of {}; working copy is the final pipeline commit",
-        entries.len(),
-        base_commit
-    );
-    Ok(())
-}
-
-fn apply_entry(ctx: &Ctx, series_dir: &Path, entry: &Entry) -> Result<()> {
-    match &entry.kind {
-        EntryKind::Vendor { dir, repo, rev } => apply_vendor(ctx, dir, repo, rev.as_deref()),
-        EntryKind::Exec { cmd } => {
-            let status = Command::new("sh")
-                .arg("-c")
-                .arg(cmd)
-                .current_dir(&ctx.root)
-                .status()
-                .map_err(|e| format!("failed to run EXEC command {cmd:?}: {e}"))?;
-            if !status.success() {
-                return Err(format!(
-                    "EXEC command failed with {status}: {cmd}"
-                ));
-            }
-            Ok(())
-        }
-        EntryKind::Patch { path } => {
-            let patch_path = safe_join(series_dir, path)?;
-            if !patch_path.is_file() {
-                return Err(format!("patch file not found: {}", patch_path.display()));
-            }
-            let patch_arg = patch_path.to_string_lossy().to_string();
-            let check = Command::new("git")
-                .args(["apply", "--check", &patch_arg])
-                .current_dir(&ctx.root)
-                .output()
-                .map_err(|e| format!("failed to run git apply: {e}"))?;
-            if !check.status.success() {
-                return Err(format!(
-                    "patch does not apply cleanly: {}:\n{}",
-                    patch_path.display(),
-                    String::from_utf8_lossy(&check.stderr).trim()
-                ));
-            }
-            let apply = Command::new("git")
-                .args(["apply", &patch_arg])
-                .current_dir(&ctx.root)
-                .output()
-                .map_err(|e| format!("failed to run git apply: {e}"))?;
-            if !apply.status.success() {
-                return Err(format!(
-                    "failed to apply patch {}:\n{}",
-                    patch_path.display(),
-                    String::from_utf8_lossy(&apply.stderr).trim()
-                ));
-            }
-            Ok(())
-        }
-    }
-}
-
-struct TempDir(PathBuf);
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn unique_temp_dir() -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    env::temp_dir().join(format!("jjpatch-vendor-{}-{nanos}", std::process::id()))
-}
-
-fn run_capture(cmd: &mut Command, what: &str) -> Result<String> {
-    let output = cmd
-        .output()
-        .map_err(|e| format!("failed to run {what}: {e}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "{what} failed:\n{}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
-}
-
-fn stable_hash(bytes: &[u8]) -> String {
-    // FNV-1a 64-bit; only used to name cache directories.
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for b in bytes {
-        hash ^= *b as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    format!("{hash:016x}")
-}
-
-fn cache_root() -> PathBuf {
-    if let Ok(v) = env::var("JJPATCH_CACHE") {
-        if !v.is_empty() {
-            return PathBuf::from(v);
-        }
-    }
-    if let Ok(v) = env::var("XDG_CACHE_HOME") {
-        if !v.is_empty() {
-            return PathBuf::from(v).join("jjpatch");
-        }
-    }
-    if let Ok(home) = env::var("HOME") {
-        if !home.is_empty() {
-            return PathBuf::from(home).join(".cache").join("jjpatch");
-        }
-    }
-    env::temp_dir().join("jjpatch-cache")
-}
-
-struct CacheLock {
-    path: PathBuf,
-}
-
-impl CacheLock {
-    fn acquire(path: PathBuf) -> Result<Self> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("create cache dir {}: {e}", parent.display()))?;
-        }
-        for _ in 0..600 {
-            match fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(mut f) => {
-                    use std::io::Write;
-                    let _ = write!(f, "{}", std::process::id());
-                    return Ok(CacheLock { path });
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                }
-                Err(e) => {
-                    return Err(format!("create cache lock {}: {e}", path.display()));
-                }
-            }
-        }
-        Err(format!(
-            "timed out waiting for vendor cache lock {}",
-            path.display()
-        ))
-    }
-}
-
-impl Drop for CacheLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
-fn normalize_local_path(path: &Path) -> PathBuf {
-    let mut prefix = path.to_path_buf();
-    let mut missing = Vec::new();
-    while !prefix.exists() {
-        match prefix.file_name() {
-            Some(name) => {
-                missing.push(name.to_os_string());
-                if !prefix.pop() {
-                    break;
-                }
-            }
-            None => break,
-        }
-    }
-    let mut result = fs::canonicalize(&prefix).unwrap_or(prefix);
-    for part in missing.iter().rev() {
-        result.push(part);
-    }
-    result
-}
-
-fn normalize_repo(ctx: &Ctx, repo: &str) -> String {
-    if repo.contains("://") || repo.starts_with("git@") {
-        return repo.to_string();
-    }
-    let p = Path::new(repo);
-    let candidate = if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        ctx.root.join(p)
-    };
-    normalize_local_path(&candidate)
-        .to_string_lossy()
-        .to_string()
-}
-
-fn apply_vendor(ctx: &Ctx, dir: &str, repo: &str, rev: Option<&str>) -> Result<()> {
-    let target = safe_join(&ctx.root, dir)?;
-    if target == ctx.root {
-        return Err("VENDOR target cannot be the repository root".to_string());
-    }
-    let repo_norm = normalize_repo(ctx, repo);
-    let cache_base = cache_root().join("vendor");
-    let key = stable_hash(repo_norm.as_bytes());
-    let cache_dir = cache_base.join(&key);
-    fs::create_dir_all(&cache_base)
-        .map_err(|e| format!("create vendor cache {}: {e}", cache_base.display()))?;
-    let lock = CacheLock::acquire(cache_base.join(format!("{key}.lock")))?;
-    let bare = cache_dir.join("repo.git");
-
-    if !bare.join("HEAD").is_file() {
-        let temp = TempDir(unique_temp_dir());
-        fs::create_dir_all(&temp.0).map_err(|e| format!("create temp dir: {e}"))?;
-        let staging = temp.0.join("repo.git");
-        let mut clone = Command::new("git");
-        clone
-            .args(["clone", "--quiet", "--mirror"])
-            .arg(&repo_norm)
-            .arg(&staging)
-            .current_dir(&ctx.root);
-        run_capture(&mut clone, "git clone --mirror")?;
-        if cache_dir.exists() {
-            let _ = fs::remove_dir_all(&cache_dir);
-        }
-        fs::create_dir_all(&cache_dir)
-            .map_err(|e| format!("create vendor cache dir {}: {e}", cache_dir.display()))?;
-        fs::rename(&staging, &bare)
-            .map_err(|e| format!("install vendor cache {}: {e}", bare.display()))?;
-        let _ = fs::write(cache_dir.join("url"), &repo_norm);
-    } else if let Ok(existing_url) = fs::read_to_string(cache_dir.join("url")) {
-        if existing_url.trim() != repo_norm {
-            return Err(format!(
-                "vendor cache collision for {repo_norm} (cache has {})",
-                existing_url.trim()
-            ));
-        }
-    }
-
-    let rev_arg = match rev {
-        Some(r) => r.to_string(),
-        None => "HEAD".to_string(),
-    };
-
-    let verify_local = Command::new("git")
-        .args(["-C"])
-        .arg(&bare)
-        .args(["rev-parse", "--verify", "--quiet", &format!("{rev_arg}^{{commit}}")])
-        .output()
-        .map_err(|e| format!("failed to run git rev-parse: {e}"))?;
-    if !verify_local.status.success() {
-        // Fetch only when the requested revision is missing from the cache.
-        let mut fetch = Command::new("git");
-        fetch
-            .args(["-C"])
-            .arg(&bare)
-            .args(["fetch", "--quiet", "--prune", "--tags", "origin"]);
-        run_capture(&mut fetch, "git fetch vendor cache")?;
-    }
-
-    let mut rev_parse = Command::new("git");
-    rev_parse
-        .args(["-C"])
-        .arg(&bare)
-        .args(["rev-parse", "--verify", &format!("{rev_arg}^{{commit}}")]);
-    let resolved = run_capture(&mut rev_parse, "git rev-parse")?
-        .trim()
-        .to_string();
-
-    let temp = TempDir(unique_temp_dir());
-    fs::create_dir_all(&temp.0).map_err(|e| format!("create temp dir: {e}"))?;
-    let tar_path = temp.0.join("tree.tar");
-    let mut archive = Command::new("git");
-    archive
-        .args(["-C"])
-        .arg(&bare)
-        .args(["archive", "--format=tar", "-o"])
-        .arg(&tar_path)
-        .arg(&resolved);
-    run_capture(&mut archive, "git archive")?;
-
-    if target.exists() {
-        if target.is_dir() {
-            fs::remove_dir_all(&target)
-                .map_err(|e| format!("remove existing vendor dir {}: {e}", target.display()))?;
-        } else {
-            fs::remove_file(&target)
-                .map_err(|e| format!("remove existing vendor file {}: {e}", target.display()))?;
-        }
-    }
-    fs::create_dir_all(&target)
-        .map_err(|e| format!("create vendor dir {}: {e}", target.display()))?;
-
-    let mut tar = Command::new("tar");
-    tar.arg("-xf").arg(&tar_path).arg("-C").arg(&target);
-    run_capture(&mut tar, "tar extract")?;
-    drop(lock);
-
-    println!("vendor {dir} <- {repo_norm}@{resolved}");
-    Ok(())
-}
-
-fn hide_commits(ctx: &Ctx, commit_ids: &[String]) -> Result<()> {
-    use jj_lib::default_backend_factories::default_backend_factories;
-    use jj_lib::default_backend_factories::default_working_copy_factories;
-    use jj_lib::default_backend_factories::default_workspace_loader_factory;
-    use jj_lib::settings::UserSettings;
-
-    let config = jj_lib::config::StackedConfig::with_defaults();
-    let home = env::var("HOME").ok().map(PathBuf::from);
-    let settings = UserSettings::from_config_and_home_dir(config, home)
-        .map_err(|e| format!("load jj settings: {e}"))?;
-    let loader = default_workspace_loader_factory()
-        .create(&ctx.root)
-        .map_err(|e| format!("load jj workspace: {e}"))?;
-    let workspace = loader
-        .load(&settings, &default_backend_factories(), &default_working_copy_factories())
-        .map_err(|e| format!("load jj workspace: {e}"))?;
-    let repo = futures::executor::block_on(workspace.load_at_head())
-        .map_err(|e| format!("load jj repo: {e}"))?;
-    let mut tx = repo.start_transaction();
-    for id in commit_ids {
-        let cid = jj_lib::backend::CommitId::try_from_hex(id)
-            .ok_or_else(|| format!("invalid commit id from jj: {id}"))?;
-        tx.repo_mut().remove_head(&cid);
-    }
-    futures::executor::block_on(tx.commit("jjpatch: hide pipeline commits"))
-        .map_err(|e| format!("commit hide transaction: {e}"))?;
-    Ok(())
-}
-
-fn cmd_pop(ctx: &Ctx, series_opt: Option<&str>) -> Result<()> {
-    let series_path = discover_series(ctx, series_opt)?;
-    let original = fs::read_to_string(&series_path)
-        .map_err(|e| format!("read {}: {e}", series_path.display()))?;
-    let original_entries = parse_series(&original)?;
-
-    // Snapshot the working copy into @ and find the marker chain ending at @.
-    let at_info = ctx.get_basic("@", false)?;
-    let at_desc = ctx.get_desc("@", true)?;
-    if !is_marker(&at_desc) {
-        return Err(
-            "working copy @ is not a pipeline commit; nothing to pop".to_string()
-        );
-    }
-
-    let mut chain_tip_to_base: Vec<(String, String)> = Vec::new();
-    let mut cur_commit = at_info.commit_id.clone();
-    let mut cur_desc = at_desc;
-    let mut cur_info = at_info;
-    let base_commit;
-    loop {
-        if !is_marker(&cur_desc) {
-            return Err("internal error: chain walk lost marker".to_string());
-        }
-        if cur_info.parents.len() != 1 {
-            return Err(format!(
-                "pipeline commit {} must have exactly one parent",
-                cur_info.commit_id
-            ));
-        }
-        chain_tip_to_base.push((cur_commit.clone(), cur_desc.clone()));
-        let parent = cur_info.parents[0].clone();
-        let parent_desc = ctx.get_desc(&parent, true)?;
-        if is_marker(&parent_desc) {
-            cur_commit = parent;
-            cur_desc = parent_desc;
-            cur_info = ctx.get_basic(&cur_commit, true)?;
-        } else {
-            base_commit = parent;
-            break;
-        }
-    }
-    chain_tip_to_base.reverse();
-    let chain = chain_tip_to_base;
-
-    if original_entries.len() != chain.len() {
-        return Err(format!(
-            "series has {} directives but the applied chain has {} commits",
-            original_entries.len(),
-            chain.len()
-        ));
-    }
-
-    let mut new_lines = Vec::new();
-    let mut parsed_entries = Vec::new();
-    for (_, desc) in &chain {
-        let line = desc.trim().to_string();
-        let entry = parse_directive(&line)?;
-        new_lines.push(line);
-        parsed_entries.push(entry);
-    }
-
-    // Switch the working copy to a fresh empty commit on top of base first.
-    ctx.jj_string(&["new", &base_commit], false)?;
-
-    // Collect patch contents and descriptions from the still-existing temp commits.
-    let series_dir = series_path
-        .parent()
-        .ok_or_else(|| "series file has no parent directory".to_string())?;
-    let mut patch_writes: Vec<(PathBuf, Vec<u8>)> = Vec::new();
-    for ((commit_id, _), entry) in chain.iter().zip(parsed_entries.iter()) {
-        if let EntryKind::Patch { path } = &entry.kind {
-            let diff = ctx.jj_bytes(
-                &["diff", "--git", "-r", commit_id],
-                true,
-            )?;
-            let patch_path = safe_join(series_dir, path)?;
-            patch_writes.push((patch_path, diff));
-        }
-    }
-
-    // Hide the temporary commits from the visible head set without abandoning
-    // them or rewriting their descendants. This keeps commit data in the store
-    // and avoids disturbing other workspaces that may reference these commits.
-    let commit_ids: Vec<String> = chain.iter().map(|(id, _)| id.clone()).collect();
-    hide_commits(ctx, &commit_ids)?;
-
-    // Write patch files and rewrite directives in the series file.
-    for (path, bytes) in patch_writes {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("create {}: {e}", parent.display()))?;
-        }
-        fs::write(&path, bytes).map_err(|e| format!("write {}: {e}", path.display()))?;
-    }
-    let updated_series = replace_directive_lines(&original, &new_lines)?;
-    fs::write(&series_path, updated_series)
-        .map_err(|e| format!("write {}: {e}", series_path.display()))?;
-
-    println!(
-        "popped {} pipeline commits; working copy is a new empty commit on top of {}",
-        chain.len(),
-        base_commit
-    );
-    Ok(())
-}
-
 fn replace_directive_lines(original: &str, new_lines: &[String]) -> Result<String> {
     let mut out_lines = Vec::new();
     let mut idx = 0;
@@ -1002,25 +1365,4 @@ fn replace_directive_lines(original: &str, new_lines: &[String]) -> Result<Strin
         result.push('\n');
     }
     Ok(result)
-}
-
-fn cmd_status(ctx: &Ctx, series_opt: Option<&str>) -> Result<()> {
-    let series_path = discover_series(ctx, series_opt)?;
-    let text = fs::read_to_string(&series_path)
-        .map_err(|e| format!("read {}: {e}", series_path.display()))?;
-    let entries = parse_series(&text)?;
-    let at = ctx.get_basic("@", false)?;
-    let desc = ctx.get_desc("@", true)?;
-    println!("repo: {}", ctx.root.display());
-    println!("series: {} ({} directives)", series_path.display(), entries.len());
-    println!("@ commit: {}", at.commit_id);
-    println!("@ change: {}", at.change_id);
-    println!("@ empty: {}", at.empty);
-    println!("@ description: {}", desc);
-    if is_marker(&desc) {
-        println!("state: applied (working copy is a pipeline commit)");
-    } else {
-        println!("state: base/clean");
-    }
-    Ok(())
 }
