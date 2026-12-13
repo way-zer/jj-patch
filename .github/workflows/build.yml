@@ -5,6 +5,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     strategy:
@@ -17,7 +21,7 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             artifact: jjpatch-windows-x64
-          - os: macos-15
+          - os: macos-26
             target: aarch64-apple-darwin
             artifact: jjpatch-macos-arm64
     runs-on: ${{ matrix.os }}
@@ -76,4 +80,5 @@ jobs:
             release-assets/jjpatch-windows-x64/jjpatch-windows-x64.zip
             release-assets/jjpatch-macos-arm64/jjpatch-macos-arm64.tar.gz
           fail_on_unmatched_files: true
+          overwrite_files: true
           generate_release_notes: true
