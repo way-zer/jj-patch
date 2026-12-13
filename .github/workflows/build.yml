@@ -34,6 +34,11 @@ jobs:
           rustup toolchain install 1.100.1 --profile minimal --target ${{ matrix.target }}
           rustup default 1.100.1
 
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
       - name: Build
         shell: bash
         run: cargo build --release --locked --target ${{ matrix.target }}
