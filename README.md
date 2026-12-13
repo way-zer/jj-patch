@@ -117,16 +117,15 @@ this workspace.
 
 ### pop
 
-1. Snapshots the working copy (so edits to the final `[PATCH]` commit are
-   captured).
-2. Walks the marker chain ending at `@-` back to the base commit (a clean
-   working-copy commit `@` is always treated as the working copy, and edits in
-   it are folded into the last patch when exporting). A legacy chain ending
-   directly at a marker commit `@` is also accepted.
+1. Walks the marker chain ending at `@-` back to the base commit, exporting
+   each temporary `[PATCH]` commit's diff (the working copy `@` is kept as the
+   working commit and its edits are not mixed into patch exports). A legacy
+   chain ending directly at a marker commit `@` is also accepted.
 3. Generates each `[PATCH]` commit's diff in standard git unified-diff format
    from the jj store using `jj-lib`'s unified diff presentation and writes it
-   back to its patch file; writes the marker descriptions into the `series`
-   file, creating or overwriting `<repo>/patches/series` (or `--series <path>`).
+   back to its normalized patch file path; writes the marker descriptions
+   verbatim into the `series` file, creating or overwriting
+   `<repo>/patches/series` (or `--series <path>`).
 4. Resets the existing working-copy commit `@` onto the base tree (same change
    id and description, preserving the working commit) and snapshots the popped
    result into it.

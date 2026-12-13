@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.3
+
+### Changed
+
+- `[PATCH]` directive lines and commit descriptions stay verbatim (and match
+  in the series file), while the patch file path is normalized: `.`
+  components collapsed, spaces replaced with `-`, and `.patch` appended when
+  the name does not already end in `.patch` or `.diff` (matching quahog's
+  patch file naming).
+
+
 ## 0.2.2
 
 ### Changed

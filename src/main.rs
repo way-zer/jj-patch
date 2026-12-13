@@ -1417,6 +1417,38 @@ fn parse_series(text: &str) -> Result<Vec<Entry>> {
     Ok(entries)
 }
 
+/// Normalizes a `[PATCH]` name the same way quahog does: reject unsafe paths,
+/// collapse `.` components, replace spaces with dashes, and add a `.patch`
+/// suffix unless it already ends in `.patch` or `.diff`.
+fn normalize_patch_path(raw: &str) -> Result<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("[PATCH] path is empty".to_string());
+    }
+    validate_relative_str(raw)?;
+    let mut comps: Vec<String> = Vec::new();
+    for comp in Path::new(raw).components() {
+        match comp {
+            Component::Normal(s) => {
+                let s = s
+                    .to_str()
+                    .ok_or_else(|| format!("[PATCH] path is not valid UTF-8: {raw:?}"))?;
+                comps.push(s.replace(' ', "-"));
+            }
+            Component::CurDir => {}
+            _ => return Err(format!("invalid path in [PATCH]: {raw:?}")),
+        }
+    }
+    if comps.is_empty() {
+        return Err("[PATCH] path is empty".to_string());
+    }
+    let mut path = comps.join("/");
+    if !path.ends_with(".patch") && !path.ends_with(".diff") {
+        path.push_str(".patch");
+    }
+    Ok(path)
+}
+
 fn parse_directive(line: &str) -> Result<Entry> {
     let line = line.trim();
     if let Some(rest) = line.strip_prefix("[VENDOR] ") {
@@ -1447,16 +1479,10 @@ fn parse_directive(line: &str) -> Result<Entry> {
             kind: EntryKind::Exec { cmd },
         })
     } else if let Some(rest) = line.strip_prefix("[PATCH] ") {
-        let path = rest.trim();
-        if path.is_empty() {
-            return Err("[PATCH] path is empty".to_string());
-        }
-        validate_relative_str(path)?;
+        let path = normalize_patch_path(rest)?;
         Ok(Entry {
             line: line.to_string(),
-            kind: EntryKind::Patch {
-                path: path.to_string(),
-            },
+            kind: EntryKind::Patch { path },
         })
     } else {
         Err(format!(

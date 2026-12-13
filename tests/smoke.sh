@@ -78,6 +78,29 @@ jj commit --quiet -m base
 check "$(cat third/foo/a.txt)" "alpha" "vendor cache offline"
 
 # ---------------------------------------------------------------------------
+# A2. PATCH directive names are normalized (path, spaces, .patch suffix)
+# ---------------------------------------------------------------------------
+new_repo "$WORK/norm_root"
+printf 'old\n' > f.txt
+mkdir -p patches
+cat > patches/0001-foo.patch <<'EOF'
+--- a/f.txt
++++ b/f.txt
+@@ -1 +1 @@
+-old
++new
+EOF
+printf '[PATCH] ./0001 foo\n' > patches/series
+jj commit --quiet -m base
+"$JJPATCH" apply >/dev/null
+check "$(cat f.txt)" "new" "normalized patch path applied"
+check "$(jj log --no-graph -r @- -T 'description.first_line()')" "[PATCH] ./0001 foo" "marker name unchanged"
+"$JJPATCH" pop >/dev/null
+check "$(cat patches/series)" "[PATCH] ./0001 foo" "series name unchanged"
+check "$(grep -c '^+new$' patches/0001-foo.patch)" "1" "pop normalized patch file"
+jj commit --quiet -m 'commit patches'
+
+# ---------------------------------------------------------------------------
 # B. eval creates marker commit and inserts after @ when needed
 # ---------------------------------------------------------------------------
 new_repo "$WORK/eval_root"

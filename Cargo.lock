@@ -2148,7 +2148,7 @@ dependencies = [
 
 [[package]]
 name = "jjpatch"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "bstr",
  "futures",
