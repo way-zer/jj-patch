@@ -55,3 +55,25 @@ jobs:
           name: ${{ matrix.artifact }}
           path: dist/*
           if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release-assets/jjpatch-linux-x64/jjpatch-linux-x64.tar.gz
+            release-assets/jjpatch-windows-x64/jjpatch-windows-x64.zip
+            release-assets/jjpatch-macos-arm64/jjpatch-macos-arm64.tar.gz
+          fail_on_unmatched_files: true
+          generate_release_notes: true
