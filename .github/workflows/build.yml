@@ -1,0 +1,57 @@
+name: build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            artifact: jjpatch-linux-x64
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: jjpatch-windows-x64
+          - os: macos-14
+            target: aarch64-apple-darwin
+            artifact: jjpatch-macos-arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust 1.100.1
+        shell: bash
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --target ${{ matrix.target }}
+          rustup default 1.100.1
+
+      - name: Build
+        shell: bash
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          if [ "${{ matrix.target }}" = "x86_64-pc-windows-msvc" ]; then
+            cp "target/${{ matrix.target }}/release/jjpatch.exe" dist/
+            cp README.md CHANGELOG.md dist/
+            (cd dist && python -c "import zipfile; z=zipfile.ZipFile('${{ matrix.artifact }}.zip','w',zipfile.ZIP_DEFLATED); [z.write(f) for f in ['jjpatch.exe','README.md','CHANGELOG.md']]; z.close()")
+          else
+            cp "target/${{ matrix.target }}/release/jjpatch" dist/
+            cp README.md CHANGELOG.md dist/
+            tar -czf "dist/${{ matrix.artifact }}.tar.gz" -C dist jjpatch README.md CHANGELOG.md
+          fi
+          ls -la dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/*
+          if-no-files-found: error
