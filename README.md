@@ -42,7 +42,7 @@ It reads an ordered `series` file containing:
 
 ```text
 jjpatch apply [--series <path>] [--base <rev>]
-jjpatch pop   [--series <path>]
+jjpatch pop [--series <path>]
 jjpatch status [--series <path>]
 jjpatch eval '<directive>'
 jjpatch vendor <dir> <repo[@<rev>]>
@@ -55,8 +55,9 @@ existing working-copy commit `@` is preserved: a temporary working commit is
 used to build the directive commit on top of `@-`, then `@` (same change id,
 including its current changes) is rebased onto it. It accepts `[VENDOR] ...`,
 `[EXEC] ...`, and `[PATCH] ...`; for `[PATCH]` the path is resolved relative
-to the repository root. On failure it rolls back to the pre-operation
-repository view. This supports workflows like:
+to the repository root. On failure the staged transaction is discarded and the
+working copy is restored without recording a jj operation. This supports
+workflows like:
 
 ```sh
 jjpatch apply --series patches/foo/series
@@ -69,6 +70,21 @@ jjpatch eval '[VENDOR] third/foo /path/to/repo@<rev>'
 and `eval '[EXEC] ...'`. All single-step commands exit non-zero on error.
 
 `--series` defaults to `<repo>/patches/series`.
+
+Each `apply`, `pop`, `eval`, `vendor`, and `exec` command stages its
+working-copy snapshot, pipeline commits, and final view update in a single jj
+transaction and commits exactly one jj operation. `jj undo` and `jj op restore`
+therefore undo or restore the whole command. While a command runs, jjpatch
+holds the workspace working-copy lock, so `[EXEC]` commands must not invoke
+`jj` or `jjpatch` on the same workspace. In a colocated Git repository the
+Git HEAD/index reset and ref export are performed in the same operation too,
+so no follow-up `export git refs` operation is needed.
+
+If a jjpatch process is killed or crashes while a command is running (for
+example, during a long `[EXEC]`), the transaction is not recorded but the
+working tree may already contain partially applied files. Run `jj restore` to
+reset the working copy to the unchanged working-copy commit, then re-run the
+command.
 
 Configuration is loaded from the same locations jj uses: `JJ_CONFIG` when set,
 otherwise `~/.jjconfig.toml`, `$XDG_CONFIG_HOME/jj/config.toml` (or
@@ -97,10 +113,10 @@ apply/pop independently; temporary commits are scoped by the workspace's own
 `apply` follows quahog's strict conflict behavior: a `[PATCH]` that does not
 apply cleanly is an error. No conflict markers or 3-way merge are attempted.
 
-All failures print to stderr and stop the pipeline, then restore the repository
-view to the operation captured before apply and check out the previous
-working-copy commit (the equivalent of `jj op restore`, implemented through
-`jj-lib`):
+All failures print to stderr and stop the pipeline. The staged transaction is
+discarded and the working copy is restored to the state captured before apply.
+No jj operation is recorded, so a failed apply leaves the operation log and
+visible history unchanged:
 
 - not inside a jj repo; missing/ambiguous `series`, invalid directive, empty
   `[EXEC]`/`[PATCH]`, unsafe paths
@@ -111,9 +127,9 @@ working-copy commit (the equivalent of `jj op restore`, implemented through
 - PATCH errors: missing patch file, unsupported binary patch, patch does not
   apply cleanly
 
-Restoring the view is repository-wide; avoid running concurrent workspace
-operations while an apply is in progress if you depend on rolling back only
-this workspace.
+The workspace working-copy lock is held for the whole command; do not run
+another `jj`/`jjpatch` command on the same workspace while an apply is in
+progress.
 
 ### pop
 
@@ -138,9 +154,14 @@ this workspace.
 6. Leaves the updated patch files and series file as working-copy changes in
    `@`; the user commits them to keep the repository's history.
 
+The whole pop (including hiding the chain and snapshotting the written patch
+files) is committed as one jj operation.
+
 ### status
 
-Prints repo/series info and whether the current `@` is a pipeline commit.
+Prints repo/series info and whether the current `@` is a pipeline commit. It
+snapshots the working copy first, recording a `jjpatch: snapshot working copy`
+operation only if there were uncommitted changes.
 
 ## Building
 
@@ -151,5 +172,6 @@ cargo build --release --locked
 ```
 
 `tests/smoke.sh` exercises apply/pop/re-apply, eval, vendor caching, patch
-conflicts, and rollback. It uses `jj` and `git` only to set up test
-repositories, not to run `jjpatch`.
+conflicts, rollback, and single-operation records.
+It uses `jj` and `git` only to set up test repositories and inspect the
+result, not to run `jjpatch`.

@@ -24,6 +24,8 @@ use jj_lib::matchers::EverythingMatcher;
 use jj_lib::matchers::NothingMatcher;
 use jj_lib::matchers::PrefixMatcher;
 use jj_lib::merged_tree::MergedTree;
+use jj_lib::op_store::OperationId;
+use jj_lib::ref_name::WorkspaceNameBuf;
 use jj_lib::repo::ReadonlyRepo;
 use jj_lib::repo::Repo;
 use jj_lib::repo_path::RepoPath;
@@ -41,6 +43,7 @@ use jj_lib::settings::UserSettings;
 use jj_lib::store::Store;
 use jj_lib::transaction::Transaction;
 use jj_lib::ui_path::RepoPathUiConverter;
+use jj_lib::workspace::LockedWorkspace;
 use jj_lib::workspace::WorkingCopyFreshness;
 use jj_lib::workspace::Workspace;
 use jj_lib::working_copy::SnapshotOptions;
@@ -343,6 +346,7 @@ struct App {
     root: PathBuf,
     workspace: Workspace,
     repo: Arc<ReadonlyRepo>,
+    user_email: String,
 }
 
 impl App {
@@ -350,6 +354,7 @@ impl App {
         let root = discover_workspace_root()?;
         let repo_dir = root.join(".jj").join("repo");
         let settings = load_settings(&root, &repo_dir)?;
+        let user_email = settings.user_email().to_string();
         let loader = default_workspace_loader_factory()
             .create(&root)
             .map_err(|e| format!("load jj workspace: {e}"))?;
@@ -368,47 +373,47 @@ impl App {
             root,
             workspace,
             repo,
+            user_email,
         })
     }
 
-    fn workspace_name(&self) -> jj_lib::ref_name::WorkspaceNameBuf {
+    fn workspace_name(&self) -> WorkspaceNameBuf {
         self.workspace.workspace_name().to_owned()
     }
+}
 
-    async fn reload_head(&mut self) -> Result<()> {
-        self.repo = self
-            .workspace
-            .load_at_head()
-            .await
-            .map_err(|e| format!("load jj repo: {e}"))?;
-        Ok(())
-    }
+// ---------------------------------------------------------------------------
+// Session: stage one command as a single jj operation
+// ---------------------------------------------------------------------------
 
-    async fn wc_commit(&self) -> Result<Commit> {
-        let name = self.workspace_name();
-        let id = self
-            .repo
-            .view()
-            .get_wc_commit_id(&name)
-            .ok_or_else(|| "workspace has no working-copy commit".to_string())?
-            .clone();
-        self.repo
-            .store()
-            .get_commit_async(&id)
-            .await
-            .map_err(|e| format!("read working-copy commit: {e}"))
-    }
+/// A command session that stages all repository and working-copy changes in a
+/// single jj transaction. Pipeline commits are created and rewritten inside the
+/// transaction; only the final state is committed as one operation. On failure
+/// the transaction is dropped and the working copy is restored to its starting
+/// files, so no operation (and no visible intermediate commit) is left behind.
+struct Session<'a> {
+    root: PathBuf,
+    name: WorkspaceNameBuf,
+    locked: LockedWorkspace<'a>,
+    tx: Transaction,
+    orig_op_id: OperationId,
+    /// Working-copy commit from the base operation, before the initial
+    /// snapshot. Used to update the colocated Git HEAD/index consistently.
+    orig_wc: Commit,
+    /// Working-copy commit after the initial snapshot (includes the user's
+    /// uncommitted edits). This is what a failed command restores.
+    initial_wc: Commit,
+    /// Current working-copy commit in the staged transaction.
+    working: Commit,
+}
 
-    /// Snapshots the working copy into `@`. Commits a jj operation only if
-    /// the tree changed.
-    async fn snapshot(&mut self) -> Result<()> {
-        self.snapshot_with_force(None).await
-    }
-
-    async fn snapshot_with_force(&mut self, force: Option<&ForceTrack>) -> Result<()> {
-        let name = self.workspace_name();
-        self.reload_head().await?;
-        let repo = self.repo.clone();
+impl<'a> Session<'a> {
+    async fn start(
+        workspace: &'a mut Workspace,
+        root: PathBuf,
+        repo: Arc<ReadonlyRepo>,
+        name: WorkspaceNameBuf,
+    ) -> Result<Session<'a>> {
         let wc_id = repo
             .view()
             .get_wc_commit_id(&name)
@@ -419,30 +424,51 @@ impl App {
             .get_commit_async(&wc_id)
             .await
             .map_err(|e| format!("read working-copy commit: {e}"))?;
-        let mut locked_ws = self
-            .workspace
+        let mut locked = workspace
             .start_working_copy_mutation()
             .await
             .map_err(|e| format!("lock working copy: {e}"))?;
-        match WorkingCopyFreshness::check_stale(
-            locked_ws.locked_wc(),
-            &wc_commit,
-            &repo,
-        )
-        .await
-        .map_err(|e| format!("check working copy freshness: {e}"))?
+        match WorkingCopyFreshness::check_stale(locked.locked_wc(), &wc_commit, &repo)
+            .await
+            .map_err(|e| format!("check working copy freshness: {e}"))?
         {
             WorkingCopyFreshness::Fresh => {}
             WorkingCopyFreshness::Updated(_) => {
-                return Err("working copy operation is newer than repository; run jj first".to_string());
+                return Err(
+                    "working copy operation is newer than repository; run jj first".to_string(),
+                );
             }
             WorkingCopyFreshness::WorkingCopyStale => {
                 return Err("working copy is stale; run jj first".to_string());
             }
             WorkingCopyFreshness::SiblingOperation => {
-                return Err("working copy operation is a sibling of repository head; run jj first".to_string());
+                return Err(
+                    "working copy operation is a sibling of repository head; run jj first"
+                        .to_string(),
+                );
             }
         }
+        let orig_op_id = repo.op_id().clone();
+        let tx = repo.start_transaction();
+        let mut session = Session {
+            root,
+            name,
+            locked,
+            tx,
+            orig_op_id,
+            orig_wc: wc_commit.clone(),
+            initial_wc: wc_commit.clone(),
+            working: wc_commit,
+        };
+        // Snapshot the user's working-copy edits into the staged commit so they
+        // are part of the same operation and survive the pipeline builds.
+        session.snapshot_working().await?;
+        session.initial_wc = session.working.clone();
+        Ok(session)
+    }
+
+    /// Snapshots the working copy into a tree without committing an operation.
+    async fn snapshot_tree(&mut self, force: Option<&ForceTrack>) -> Result<MergedTree> {
         let base_ignores = GitIgnoreFile::empty();
         let everything = EverythingMatcher;
         let nothing = NothingMatcher;
@@ -468,290 +494,236 @@ impl App {
             force_tracking_matcher: force_matcher,
             max_new_file_size: u64::MAX,
         };
-        let (new_tree, _stats) = locked_ws
+        let (new_tree, _stats) = self
+            .locked
             .locked_wc()
             .snapshot(&options)
             .await
             .map_err(|e| format!("snapshot working copy: {e}"))?;
-        if new_tree.tree_ids_and_labels() != wc_commit.tree().tree_ids_and_labels() {
-            let mut tx = repo.start_transaction();
-            let new_wc = tx
+        Ok(new_tree)
+    }
+
+    /// Snapshots the working copy and updates the staged working-copy commit
+    /// (and its tree) if anything changed.
+    async fn snapshot_working(&mut self) -> Result<()> {
+        let tree = self.snapshot_tree(None).await?;
+        if tree.tree_ids_and_labels() != self.working.tree().tree_ids_and_labels() {
+            let working = self.working.clone();
+            let new = self.rewrite(&working, Some(tree), None).await?;
+            self.tx
                 .repo_mut()
-                .rewrite_commit(&wc_commit)
-                .await
-                .set_tree(new_tree)
-                .write()
-                .await
-                .map_err(|e| format!("snapshot commit: {e}"))?;
-            tx.repo_mut()
-                .set_wc_commit(name.clone(), new_wc.id().clone())
+                .set_wc_commit(self.name.clone(), new.id().clone())
                 .map_err(|e| format!("set working-copy commit: {e}"))?;
-            tx.repo_mut()
-                .rebase_descendants()
-                .await
-                .map_err(|e| format!("rebase descendants: {e}"))?;
-            let new_repo = tx
-                .commit("jjpatch: snapshot working copy")
-                .await
-                .map_err(|e| format!("commit snapshot operation: {e}"))?;
-            locked_ws
-                .finish(new_repo.op_id().clone())
-                .await
-                .map_err(|e| format!("finish working-copy snapshot: {e}"))?;
-            self.repo = new_repo;
-        } else {
-            locked_ws
-                .finish(repo.op_id().clone())
-                .await
-                .map_err(|e| format!("finish working-copy snapshot: {e}"))?;
-            self.repo = repo;
+            self.working = new;
         }
         Ok(())
     }
 
-    /// Updates the working copy and app state after a transaction that
-    /// changed this workspace's working-copy commit.
-    async fn after_tx(
+    /// Rewrites `commit` in the staged transaction and rebases descendants.
+    async fn rewrite(
         &mut self,
-        tx: Transaction,
-        description: &str,
-        old_wc: &Commit,
-        new_wc_id: CommitId,
-    ) -> Result<Arc<ReadonlyRepo>> {
-        let new_repo = tx
-            .commit(description)
-            .await
-            .map_err(|e| format!("commit jj operation: {e}"))?;
-        let new_wc = new_repo
-            .store()
-            .get_commit_async(&new_wc_id)
-            .await
-            .map_err(|e| format!("read new working-copy commit: {e}"))?;
-        self.workspace
-            .check_out(
-                new_repo.op_id().clone(),
-                Some(&old_wc.tree()),
-                &new_wc,
-            )
-            .await
-            .map_err(|e| format!("check out working copy: {e}"))?;
-        self.repo = new_repo.clone();
-        Ok(new_repo)
-    }
-
-    /// Creates a new empty working-copy commit on top of `parent_id` and
-    /// checks out its tree (`jj new <parent>`).
-    async fn new_commit_on(&mut self, parent_id: &CommitId) -> Result<Commit> {
-        let name = self.workspace_name();
-        let repo = self.repo.clone();
-        let parent = repo
-            .store()
-            .get_commit_async(parent_id)
-            .await
-            .map_err(|e| format!("read parent commit: {e}"))?;
-        let old_wc = self.wc_commit().await?;
-        let mut tx = repo.start_transaction();
-        let new_commit = tx
-            .repo_mut()
-            .new_commit(vec![parent_id.clone()], parent.tree())
+        commit: &Commit,
+        tree: Option<MergedTree>,
+        description: Option<String>,
+    ) -> Result<Commit> {
+        let mut builder = self.tx.repo_mut().rewrite_commit(commit).await;
+        if let Some(tree) = tree {
+            builder = builder.set_tree(tree);
+        }
+        if let Some(description) = description {
+            builder = builder.set_description(description);
+        }
+        let new_commit = builder
             .write()
             .await
-            .map_err(|e| format!("create commit: {e}"))?;
-        tx.repo_mut()
-            .edit(name, &new_commit)
-            .await
-            .map_err(|e| format!("set working-copy commit: {e}"))?;
-        tx.repo_mut()
+            .map_err(|e| format!("rewrite commit: {e}"))?;
+        self.tx
+            .repo_mut()
             .rebase_descendants()
             .await
             .map_err(|e| format!("rebase descendants: {e}"))?;
-        self.after_tx(tx, "jjpatch: new commit", &old_wc, new_commit.id().clone())
-            .await?;
         Ok(new_commit)
     }
 
-    /// Creates a new commit on `parent_id` and switches the working copy to
-    /// it without abandoning or rewriting the previous working-copy commit.
-    /// Used to run pipeline directives while preserving `@` for a later
-    /// rebase.
-    async fn switch_to_new_work_commit(&mut self, parent_id: &CommitId) -> Result<Commit> {
-        let name = self.workspace_name();
-        let repo = self.repo.clone();
-        let parent = repo
-            .store()
-            .get_commit_async(parent_id)
-            .await
-            .map_err(|e| format!("read parent commit: {e}"))?;
-        let old_wc = self.wc_commit().await?;
-        let mut tx = repo.start_transaction();
-        let new_commit = tx
+    /// Sets the workspace's working-copy commit and checks it out.
+    async fn set_working(&mut self, new_wc: Commit) -> Result<()> {
+        self.tx
             .repo_mut()
-            .new_commit(vec![parent_id.clone()], parent.tree())
-            .write()
-            .await
-            .map_err(|e| format!("create working commit: {e}"))?;
-        tx.repo_mut()
-            .set_wc_commit(name, new_commit.id().clone())
+            .set_wc_commit(self.name.clone(), new_wc.id().clone())
             .map_err(|e| format!("set working-copy commit: {e}"))?;
-        let new_repo = tx
-            .commit("jjpatch: prepare working commit")
-            .await
-            .map_err(|e| format!("commit jj operation: {e}"))?;
-        let new_wc = new_repo
-            .store()
-            .get_commit_async(new_commit.id())
-            .await
-            .map_err(|e| format!("read new working commit: {e}"))?;
-        self.workspace
-            .check_out(new_repo.op_id().clone(), Some(&old_wc.tree()), &new_wc)
+        self.locked
+            .locked_wc()
+            .check_out(&new_wc)
             .await
             .map_err(|e| format!("check out working copy: {e}"))?;
-        self.repo = new_repo;
-        Ok(new_wc)
+        self.working = new_wc;
+        Ok(())
     }
 
-    /// Rebases the original working-copy commit onto the newly built pipeline
-    /// tip, preserving its content/change id and making it `@` again.
-    async fn rebase_working_commit_onto(
-        &mut self,
-        working: &Commit,
-        new_parent: &Commit,
-    ) -> Result<Commit> {
-        let name = self.workspace_name();
-        let repo = self.repo.clone();
-        let old_wc = self.wc_commit().await?;
-        let mut tx = repo.start_transaction();
+    /// Creates a new commit on `parent` (with the parent's tree) and checks it
+    /// out in the working copy, without changing the workspace's `@` pointer.
+    /// Used to run a directive step on the filesystem inside the staged tx.
+    async fn checkout_new_commit_on(&mut self, parent: &Commit) -> Result<Commit> {
+        let new_commit = self
+            .tx
+            .repo_mut()
+            .new_commit(vec![parent.id().clone()], parent.tree())
+            .write()
+            .await
+            .map_err(|e| format!("create commit: {e}"))?;
+        self.locked
+            .locked_wc()
+            .check_out(&new_commit)
+            .await
+            .map_err(|e| format!("check out working copy: {e}"))?;
+        Ok(new_commit)
+    }
+
+    /// Rebases the staged working-copy commit onto `new_parent`, preserving its
+    /// content/change id, and makes it `@` again.
+    async fn rebase_working_onto(&mut self, new_parent: &Commit) -> Result<Commit> {
+        let working = self.working.clone();
         let rebased = jj_lib::rewrite::rebase_commit(
-            tx.repo_mut(),
-            working.clone(),
+            self.tx.repo_mut(),
+            working,
             vec![new_parent.id().clone()],
         )
         .await
         .map_err(|e| format!("rebase working-copy commit: {e}"))?;
-        tx.repo_mut()
-            .set_wc_commit(name, rebased.id().clone())
-            .map_err(|e| format!("set working-copy commit: {e}"))?;
-        tx.repo_mut()
+        self.tx
+            .repo_mut()
             .rebase_descendants()
             .await
             .map_err(|e| format!("rebase descendants: {e}"))?;
-        self.after_tx(
-            tx,
-            "jjpatch: rebase working-copy commit",
-            &old_wc,
-            rebased.id().clone(),
-        )
-        .await?;
+        self.set_working(rebased.clone()).await?;
         Ok(rebased)
     }
 
-    /// Rewrites the existing working-copy commit onto `new_parent` with the
-    /// parent's tree (preserving its change id and description). Used by pop
-    /// so the popped result stays in the same working `@` for the user.
-    async fn reset_working_commit_onto(
-        &mut self,
-        working: &Commit,
-        new_parent: &Commit,
-    ) -> Result<Commit> {
-        let name = self.workspace_name();
-        let repo = self.repo.clone();
-        let old_wc = self.wc_commit().await?;
-        let mut tx = repo.start_transaction();
-        let new_wc = tx
+    /// Rewrites the staged working-copy commit onto `new_parent` with the
+    /// parent's tree (preserving its change id and description), used by pop.
+    async fn reset_working_onto(&mut self, new_parent: &Commit) -> Result<()> {
+        let working = self.working.clone();
+        let reset = self
+            .tx
             .repo_mut()
-            .rewrite_commit(working)
+            .rewrite_commit(&working)
             .await
             .set_parents(vec![new_parent.id().clone()])
             .set_tree(new_parent.tree())
             .write()
             .await
             .map_err(|e| format!("reset working-copy commit: {e}"))?;
-        tx.repo_mut()
-            .set_wc_commit(name, new_wc.id().clone())
-            .map_err(|e| format!("set working-copy commit: {e}"))?;
-        tx.repo_mut()
+        self.tx
+            .repo_mut()
             .rebase_descendants()
             .await
             .map_err(|e| format!("rebase descendants: {e}"))?;
-        self.after_tx(tx, "jjpatch: pop onto working copy", &old_wc, new_wc.id().clone())
-            .await?;
-        Ok(new_wc)
+        self.set_working(reset).await?;
+        Ok(())
     }
 
-    async fn describe_wc(&mut self, description: &str) -> Result<()> {
-        let name = self.workspace_name();
-        let repo = self.repo.clone();
-        let old_wc = self.wc_commit().await?;
-        let mut tx = repo.start_transaction();
-        let new_wc = tx
+    /// Creates a fresh working-copy commit on `parent` (legacy pop path).
+    async fn new_working_commit_on(&mut self, parent: &Commit) -> Result<()> {
+        let new_commit = self
+            .tx
             .repo_mut()
-            .rewrite_commit(&old_wc)
-            .await
-            .set_description(description)
+            .new_commit(vec![parent.id().clone()], parent.tree())
             .write()
             .await
-            .map_err(|e| format!("describe commit: {e}"))?;
-        tx.repo_mut()
-            .set_wc_commit(name, new_wc.id().clone())
-            .map_err(|e| format!("set working-copy commit: {e}"))?;
-        tx.repo_mut()
-            .rebase_descendants()
-            .await
-            .map_err(|e| format!("rebase descendants: {e}"))?;
-        self.after_tx(tx, "jjpatch: describe", &old_wc, new_wc.id().clone())
-            .await?;
+            .map_err(|e| format!("create commit: {e}"))?;
+        self.set_working(new_commit).await?;
         Ok(())
     }
 
-    /// Restores the repository view to `target` and checks out the target
-    /// workspace commit. Equivalent to `jj op restore` for our purposes.
-    async fn rollback_to(&mut self, target: &Arc<ReadonlyRepo>) -> Result<()> {
-        let name = self.workspace_name();
-        // Capture any partial working-tree mutations left by the failed
-        // directive first, so the checkout back to the target commit knows to
-        // restore/remove those files.
-        self.snapshot().await?;
-        let current = self
-            .workspace
-            .load_at_head()
-            .await
-            .map_err(|e| format!("load jj repo: {e}"))?;
-        let target_view = target.view().store_view().clone();
-        let mut tx = current.start_transaction();
-        tx.repo_mut().set_view(target_view);
-        let new_repo = tx
-            .commit("jjpatch: rollback")
-            .await
-            .map_err(|e| format!("commit rollback operation: {e}"))?;
-        let wc_id = target
-            .view()
-            .get_wc_commit_id(&name)
-            .cloned()
-            .ok_or_else(|| "target operation has no working-copy commit".to_string())?;
-        let wc_commit = target
-            .store()
-            .get_commit_async(&wc_id)
-            .await
-            .map_err(|e| format!("read target working-copy commit: {e}"))?;
-        self.workspace
-            .check_out(new_repo.op_id().clone(), None, &wc_commit)
-            .await
-            .map_err(|e| format!("check out rollback target: {e}"))?;
-        self.repo = new_repo;
-        Ok(())
-    }
-
-    async fn hide_commits(&mut self, commit_ids: &[CommitId]) -> Result<()> {
-        let repo = self.repo.clone();
-        let mut tx = repo.start_transaction();
+    /// Hides commits from the visible head set (same as `jj abandon` without
+    /// rewriting descendants).
+    fn hide_commits(&mut self, commit_ids: &[CommitId]) {
         for id in commit_ids {
-            tx.repo_mut().remove_head(id);
+            self.tx.repo_mut().remove_head(id);
         }
-        self.repo = tx
-            .commit("jjpatch: hide pipeline commits")
+    }
+
+    fn has_changes(&self) -> bool {
+        self.tx.repo().has_changes()
+    }
+
+    /// Commits the staged transaction as one jj operation and finishes the
+    /// working-copy update.
+    async fn finish(mut self, description: &str) -> Result<Arc<ReadonlyRepo>> {
+        let root = self.root.clone();
+        let old_wc = self.orig_wc.clone();
+        let new_wc = self.working.clone();
+        // Keep a colocated Git worktree's HEAD/index and exported refs in sync
+        // as part of this same jj operation, like jj's own commands do.
+        if is_colocated_git(self.tx.repo().store(), &root) {
+            if let Err(err) = jj_lib::git::reset_head(
+                self.tx.repo_mut(),
+                &self.name,
+                &root,
+                (Some(&old_wc), &new_wc),
+            )
             .await
-            .map_err(|e| format!("commit hide operation: {e}"))?;
-        Ok(())
+            {
+                let msg = format!("reset git HEAD: {err}");
+                return match self.abort().await {
+                    Ok(()) => Err(format!("{msg}\nnothing was recorded (working copy restored)")),
+                    Err(abort_err) => Err(format!("{msg}\nrestore working copy failed: {abort_err}")),
+                };
+            }
+            if let Err(err) = jj_lib::git::export_refs(self.tx.repo_mut()) {
+                let msg = format!("export git refs: {err}");
+                return match self.abort().await {
+                    Ok(()) => Err(format!("{msg}\nnothing was recorded (working copy restored)")),
+                    Err(abort_err) => Err(format!("{msg}\nrestore working copy failed: {abort_err}")),
+                };
+            }
+        }
+        let Session { locked, tx, .. } = self;
+        let new_repo = tx
+            .commit(description)
+            .await
+            .map_err(|e| format!("commit jj operation: {e}"))?;
+        let op_id = new_repo.op_id().clone();
+        locked
+            .finish(op_id)
+            .await
+            .map_err(|e| format!("finish working-copy update: {e}"))?;
+        Ok(new_repo)
+    }
+
+    /// Releases the working-copy lock without recording an operation.
+    async fn release(self) -> Result<()> {
+        let Session {
+            locked,
+            orig_op_id,
+            ..
+        } = self;
+        locked
+            .finish(orig_op_id)
+            .await
+            .map_err(|e| format!("finish working-copy update: {e}"))
+    }
+
+    /// Drops the staged transaction and restores the working copy to the state
+    /// it had after the initial snapshot (no operation is recorded).
+    async fn abort(mut self) -> Result<()> {
+        let mut errors = Vec::new();
+        // Absorb partially applied filesystem changes into the working-copy
+        // state so the checkout back to the starting tree removes them.
+        if let Err(err) = self.snapshot_tree(None).await {
+            errors.push(err);
+        }
+        if let Err(err) = self.locked.locked_wc().check_out(&self.initial_wc).await {
+            errors.push(format!("restore working copy: {err}"));
+        }
+        if let Err(err) = self.locked.finish(self.orig_op_id.clone()).await {
+            errors.push(format!("finish working-copy update: {err}"));
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
     }
 }
 
@@ -760,10 +732,13 @@ impl App {
 // ---------------------------------------------------------------------------
 
 async fn eval_entry(app: &mut App, entry: &Entry) -> Result<()> {
-    app.snapshot().await?;
-    let rollback = app.repo.clone();
+    let root = app.root.clone();
+    let name = app.workspace_name();
+    let repo = app.repo.clone();
+    let mut session = Session::start(&mut app.workspace, root.clone(), repo, name).await?;
+
     let result: Result<(String, String)> = async {
-        let working = app.wc_commit().await?;
+        let working = session.working.clone();
         if is_marker(first_line(working.description())) {
             return Err(
                 "working copy @ is a legacy pipeline commit; run `jjpatch pop` first".to_string(),
@@ -777,7 +752,7 @@ async fn eval_entry(app: &mut App, entry: &Entry) -> Result<()> {
         let base_id = working.parent_ids()[0].clone();
         let mut preloaded_patches: HashMap<PathBuf, Vec<u8>> = HashMap::new();
         if let EntryKind::Patch { path } = &entry.kind {
-            let patch_path = safe_join(&app.root, path)?;
+            let patch_path = safe_join(&root, path)?;
             if !patch_path.is_file() {
                 return Err(format!("patch file not found: {}", patch_path.display()));
             }
@@ -785,31 +760,34 @@ async fn eval_entry(app: &mut App, entry: &Entry) -> Result<()> {
                 .map_err(|e| format!("read patch {}: {e}", patch_path.display()))?;
             preloaded_patches.insert(patch_path, bytes);
         }
-        app.switch_to_new_work_commit(&base_id).await?;
-        let (force, body, line) = apply_entry(app, &app.root.clone(), entry, Some(&preloaded_patches)).await?;
-        app.snapshot_with_force(force.as_ref()).await?;
+        let base = session
+            .tx
+            .repo()
+            .store()
+            .get_commit_async(&base_id)
+            .await
+            .map_err(|e| format!("read base commit: {e}"))?;
+        let temp = session.checkout_new_commit_on(&base).await?;
+        let (force, body, line) =
+            apply_entry(&root, &root, entry, Some(&preloaded_patches)).await?;
+        let tree = session.snapshot_tree(force.as_ref()).await?;
         let description = commit_description(&line, body.as_deref());
-        app.describe_wc(&description).await?;
-        let marker = app.wc_commit().await?;
+        let marker = session.rewrite(&temp, Some(tree), Some(description)).await?;
         let marker_change = marker.change_id().reverse_hex();
-        app.rebase_working_commit_onto(&working, &marker).await?;
+        session.rebase_working_onto(&marker).await?;
         Ok((line, marker_change))
     }
     .await;
     match result {
         Ok((line, change)) => {
+            let description = format!("jjpatch: eval {line}");
+            session.finish(&description).await?;
             println!("created {} (change {})", line, change);
             Ok(())
         }
-        Err(err) => match app.rollback_to(&rollback).await {
-            Ok(()) => Err(format!(
-                "{err}\nrolled back to operation {}",
-                rollback.op_id().hex()
-            )),
-            Err(rb) => Err(format!(
-                "{err}\nrollback to operation {} failed: {rb}",
-                rollback.op_id().hex()
-            )),
+        Err(err) => match session.abort().await {
+            Ok(()) => Err(format!("{err}\noperation rolled back")),
+            Err(abort_err) => Err(format!("{err}\nrestore working copy failed: {abort_err}")),
         },
     }
 }
@@ -826,63 +804,91 @@ async fn cmd_apply(
     if entries.is_empty() {
         return Err("series contains no directives".to_string());
     }
+    let root = app.root.clone();
+    let name = app.workspace_name();
+    let repo = app.repo.clone();
+    let user_email = app.user_email.clone();
+    let mut session =
+        Session::start(&mut app.workspace, root.clone(), repo, name.clone()).await?;
 
-    app.snapshot().await?;
-    let working = app.wc_commit().await?;
-    let initial_desc = first_line(working.description()).to_string();
-    if is_marker(&initial_desc) {
-        return Err(
-            "working copy @ is already a pipeline commit; run `jjpatch pop` first".to_string(),
-        );
-    }
-    if base_opt.is_none() && working.parent_ids().len() == 1 {
-        let parent = app
-            .repo
-            .store()
-            .get_commit_async(&working.parent_ids()[0])
-            .await
-            .map_err(|e| format!("read parent commit: {e}"))?;
-        if is_marker(first_line(parent.description())) {
+    let result: Result<()> = async {
+        let working = session.working.clone();
+        let initial_desc = first_line(working.description()).to_string();
+        if is_marker(&initial_desc) {
             return Err(
-                "pipeline already ends at @-; run `jjpatch pop` first or pass --base".to_string(),
+                "working copy @ is already a pipeline commit; run `jjpatch pop` first"
+                    .to_string(),
             );
         }
-    }
-    if working.parent_ids().len() != 1 && base_opt.is_none() {
-        return Err(
-            "working copy @ must have exactly one parent to apply series".to_string(),
+        if base_opt.is_none() && working.parent_ids().len() == 1 {
+            let parent = session
+                .tx
+                .repo()
+                .store()
+                .get_commit_async(&working.parent_ids()[0])
+                .await
+                .map_err(|e| format!("read parent commit: {e}"))?;
+            if is_marker(first_line(parent.description())) {
+                return Err(
+                    "pipeline already ends at @-; run `jjpatch pop` first or pass --base"
+                        .to_string(),
+                );
+            }
+        }
+        if working.parent_ids().len() != 1 && base_opt.is_none() {
+            return Err(
+                "working copy @ must have exactly one parent to apply series".to_string(),
+            );
+        }
+        let base_id = if let Some(rev) = base_opt {
+            resolve_single_rev(&*session.tx.repo(), &root, &user_email, &name, rev).await?
+        } else {
+            working.parent_ids()[0].clone()
+        };
+        let base = session
+            .tx
+            .repo()
+            .store()
+            .get_commit_async(&base_id)
+            .await
+            .map_err(|e| format!("read base commit: {e}"))?;
+        let tip = apply_entries(&mut session, &root, &series_path, &entries, &base).await?;
+        let rebased = session.rebase_working_onto(&tip).await?;
+        println!(
+            "applied {} series entries on top of {}; pipeline ends at {}; rebased working copy @ ({})",
+            entries.len(),
+            base_id.hex(),
+            tip.id().hex(),
+            rebased.change_id().reverse_hex()
         );
+        Ok(())
     }
-    let base_commit = if let Some(rev) = base_opt {
-        resolve_single_rev(app, rev).await?
-    } else {
-        working.parent_ids()[0].clone()
-    };
-    let rollback = app.repo.clone();
+    .await;
 
-    let result = apply_entries(app, &series_path, &entries, &base_commit, &working).await;
     match result {
-        Ok(()) => Ok(()),
-        Err(err) => match app.rollback_to(&rollback).await {
-            Ok(()) => Err(format!(
-                "{err}\napply failed; rolled back to operation {}",
-                rollback.op_id().hex()
-            )),
-            Err(rollback_err) => Err(format!(
-                "{err}\nrollback to operation {} failed: {rollback_err}",
-                rollback.op_id().hex()
-            )),
+        Ok(()) => {
+            let description = format!(
+                "jjpatch: apply {} ({} entries)",
+                series_path.display(),
+                entries.len()
+            );
+            session.finish(&description).await?;
+            Ok(())
+        }
+        Err(err) => match session.abort().await {
+            Ok(()) => Err(format!("{err}\napply failed; nothing was recorded")),
+            Err(abort_err) => Err(format!("{err}\nrestore working copy failed: {abort_err}")),
         },
     }
 }
 
 async fn apply_entries(
-    app: &mut App,
+    session: &mut Session<'_>,
+    root: &Path,
     series_path: &Path,
     entries: &[Entry],
-    base_commit: &CommitId,
-    working: &Commit,
-) -> Result<()> {
+    base: &Commit,
+) -> Result<Commit> {
     let series_dir = series_path
         .parent()
         .ok_or_else(|| "series file has no parent directory".to_string())?;
@@ -900,38 +906,29 @@ async fn apply_entries(
             preloaded_patches.insert(patch_path, bytes);
         }
     }
-    let mut cur = app.switch_to_new_work_commit(base_commit).await?;
-    for (idx, entry) in entries.iter().enumerate() {
-        if idx > 0 {
-            let parent_id = cur.id().clone();
-            app.switch_to_new_work_commit(&parent_id).await?;
-        }
-        let (force, body, line) = apply_entry(app, series_dir, entry, Some(&preloaded_patches)).await?;
-        app.snapshot_with_force(force.as_ref()).await?;
+    let mut cur = base.clone();
+    for entry in entries {
+        let temp = session.checkout_new_commit_on(&cur).await?;
+        let (force, body, line) =
+            apply_entry(root, series_dir, entry, Some(&preloaded_patches)).await?;
+        let tree = session.snapshot_tree(force.as_ref()).await?;
         let description = commit_description(&line, body.as_deref());
-        app.describe_wc(&description).await?;
-        cur = app.wc_commit().await?;
+        cur = session
+            .rewrite(&temp, Some(tree), Some(description))
+            .await?;
     }
-    let rebased = app.rebase_working_commit_onto(working, &cur).await?;
-    println!(
-        "applied {} series entries on top of {}; pipeline ends at {}; rebased working copy @ ({})",
-        entries.len(),
-        base_commit.hex(),
-        cur.id().hex(),
-        rebased.change_id().reverse_hex()
-    );
-    Ok(())
+    Ok(cur)
 }
 
 async fn apply_entry(
-    app: &App,
+    root: &Path,
     series_dir: &Path,
     entry: &Entry,
     preloaded_patches: Option<&HashMap<PathBuf, Vec<u8>>>,
 ) -> Result<(Option<ForceTrack>, Option<String>, String)> {
     match &entry.kind {
         EntryKind::Vendor { dir, repo, rev } => {
-            let resolved = vendor::vendor_into(&app.root, dir, repo, rev.as_deref())?;
+            let resolved = vendor::vendor_into(root, dir, repo, rev.as_deref())?;
             let line = if rev.is_some() {
                 entry.line.clone()
             } else {
@@ -958,7 +955,7 @@ async fn apply_entry(
                 c
             };
             let status = command
-                .current_dir(&app.root)
+                .current_dir(root)
                 .status()
                 .map_err(|e| format!("failed to run EXEC command {cmd:?}: {e}"))?;
             if !status.success() {
@@ -982,8 +979,9 @@ async fn apply_entry(
                 fs::read(&patch_path)
                     .map_err(|e| format!("read patch {}: {e}", patch_path.display()))?
             };
-            let parsed = patch::parse_patch(&bytes)
-                .map_err(|e| format!("patch does not apply cleanly: {}: {e}", patch_path.display()))?;
+            let parsed = patch::parse_patch(&bytes).map_err(|e| {
+                format!("patch does not apply cleanly: {}: {e}", patch_path.display())
+            })?;
             let mut paths = Vec::new();
             for fp in &parsed.files {
                 for p in [
@@ -1004,8 +1002,9 @@ async fn apply_entry(
                     }
                 }
             }
-            patch::apply_patch(&app.root, &parsed)
-                .map_err(|e| format!("patch does not apply cleanly: {}: {e}", patch_path.display()))?;
+            patch::apply_patch(root, &parsed).map_err(|e| {
+                format!("patch does not apply cleanly: {}: {e}", patch_path.display())
+            })?;
             let body = if parsed.description.is_empty() {
                 None
             } else {
@@ -1018,143 +1017,169 @@ async fn apply_entry(
 
 async fn cmd_pop(app: &mut App, series_opt: Option<&str>) -> Result<()> {
     let series_path = series_path_for_pop(&app.root, series_opt)?;
-
-    app.snapshot().await?;
-    let at = app.wc_commit().await?;
+    let root = app.root.clone();
+    let name = app.workspace_name();
     let repo = app.repo.clone();
-    let at_desc = first_line(at.description()).to_string();
-    let (chain_start, working_tip) = if is_marker(&at_desc) {
-        // Legacy state: the working-copy commit itself is a pipeline commit.
-        (at, None)
-    } else if at.parent_ids().len() == 1 {
-        // Normal state: @ is just the working-copy commit; the pipeline chain
-        // ends at @-.
-        let parent = repo
-            .store()
-            .get_commit_async(&at.parent_ids()[0])
-            .await
-            .map_err(|e| format!("read parent commit: {e}"))?;
-        if !is_marker(first_line(parent.description())) {
-            return Err("working copy @ has no pipeline commit at @-; nothing to pop".to_string());
-        }
-        (parent, Some(at))
-    } else {
-        return Err("working copy @ has no pipeline commit at @-; nothing to pop".to_string());
-    };
+    let mut session = Session::start(&mut app.workspace, root.clone(), repo, name).await?;
 
-    let mut chain_tip_to_base: Vec<(Commit, String)> = Vec::new();
-    let mut cur = chain_start;
-    let base_commit;
-    loop {
-        let cur_desc = first_line(cur.description()).to_string();
-        if !is_marker(&cur_desc) {
-            return Err("internal error: chain walk lost marker".to_string());
-        }
-        if cur.parent_ids().len() != 1 {
-            return Err(format!(
-                "pipeline commit {} must have exactly one parent",
-                cur.id().hex()
-            ));
-        }
-        let parent_id = cur.parent_ids()[0].clone();
-        chain_tip_to_base.push((cur, cur_desc));
-        let parent = repo
-            .store()
-            .get_commit_async(&parent_id)
-            .await
-            .map_err(|e| format!("read pipeline commit: {e}"))?;
-        if is_marker(first_line(parent.description())) {
-            cur = parent;
-        } else {
-            base_commit = parent;
-            break;
-        }
-    }
-    chain_tip_to_base.reverse();
-    let chain = chain_tip_to_base;
-
-    let mut new_lines = Vec::new();
-    let mut parsed_entries = Vec::new();
-    for (_, desc) in &chain {
-        let line = desc.trim().to_string();
-        let entry = parse_directive(&line)?;
-        new_lines.push(line);
-        parsed_entries.push(entry);
-    }
-
-    // Collect patch contents while the chain commits are still visible.
-    let series_dir = series_path
-        .parent()
-        .ok_or_else(|| "series file has no parent directory".to_string())?;
-    let mut patch_writes: Vec<(PathBuf, Vec<u8>)> = Vec::new();
-    for ((commit, _), entry) in chain.iter().zip(parsed_entries.iter()) {
-        if let EntryKind::Patch { path } = &entry.kind {
-            let parent = repo
+    let result: Result<(usize, CommitId)> = async {
+        let at = session.working.clone();
+        let at_desc = first_line(at.description()).to_string();
+        let chain_start;
+        let working_tip;
+        if is_marker(&at_desc) {
+            // Legacy state: the working-copy commit itself is a pipeline commit.
+            chain_start = at.clone();
+            working_tip = None;
+        } else if at.parent_ids().len() == 1 {
+            // Normal state: @ is just the working-copy commit; the pipeline chain
+            // ends at @-.
+            let parent = session
+                .tx
+                .repo()
                 .store()
-                .get_commit_async(&commit.parent_ids()[0])
+                .get_commit_async(&at.parent_ids()[0])
                 .await
                 .map_err(|e| format!("read parent commit: {e}"))?;
-            let diff = export_commit_diff(&repo.store(), &parent.tree(), &commit.tree()).await?;
-            let body = description_body(commit.description());
-            let content = if body.is_empty() {
-                diff
+            if !is_marker(first_line(parent.description())) {
+                return Err(
+                    "working copy @ has no pipeline commit at @-; nothing to pop".to_string(),
+                );
+            }
+            chain_start = parent;
+            working_tip = Some(at.clone());
+        } else {
+            return Err(
+                "working copy @ has no pipeline commit at @-; nothing to pop".to_string(),
+            );
+        }
+
+        let store = session.tx.repo().store().clone();
+        let mut chain_tip_to_base: Vec<(Commit, String)> = Vec::new();
+        let mut cur = chain_start;
+        let base_commit;
+        loop {
+            let cur_desc = first_line(cur.description()).to_string();
+            if !is_marker(&cur_desc) {
+                return Err("internal error: chain walk lost marker".to_string());
+            }
+            if cur.parent_ids().len() != 1 {
+                return Err(format!(
+                    "pipeline commit {} must have exactly one parent",
+                    cur.id().hex()
+                ));
+            }
+            let parent_id = cur.parent_ids()[0].clone();
+            chain_tip_to_base.push((cur, cur_desc));
+            let parent = store
+                .get_commit_async(&parent_id)
+                .await
+                .map_err(|e| format!("read pipeline commit: {e}"))?;
+            if is_marker(first_line(parent.description())) {
+                cur = parent;
             } else {
-                let mut out = body.into_bytes();
-                out.extend_from_slice(b"\n\n");
-                out.extend_from_slice(&diff);
-                out
-            };
-            let patch_path = safe_join(series_dir, path)?;
-            patch_writes.push((patch_path, content));
+                base_commit = parent;
+                break;
+            }
         }
-    }
+        chain_tip_to_base.reverse();
+        let chain = chain_tip_to_base;
 
-    let mut updated_series = new_lines.join("\n");
-    if !updated_series.is_empty() {
-        updated_series.push('\n');
-    }
-
-    // Move working copy back onto the base tree (removing vendored/exec files
-    // and applied patch changes), preserving the existing @ commit when it is
-    // the normal working commit above the pipeline.
-    let base_id = base_commit.id().clone();
-    if let Some(tip) = &working_tip {
-        app.reset_working_commit_onto(tip, &base_commit).await?;
-    } else {
-        app.new_commit_on(&base_id).await?;
-    }
-
-    let mut commit_ids: Vec<CommitId> = chain.iter().map(|(c, _)| c.id().clone()).collect();
-    if let Some(tip) = &working_tip {
-        if !commit_ids.contains(tip.id()) {
-            commit_ids.push(tip.id().clone());
+        let mut new_lines = Vec::new();
+        let mut parsed_entries = Vec::new();
+        for (_, desc) in &chain {
+            let line = desc.trim().to_string();
+            let entry = parse_directive(&line)?;
+            new_lines.push(line);
+            parsed_entries.push(entry);
         }
-    }
-    app.hide_commits(&commit_ids).await?;
 
-    for (path, bytes) in patch_writes {
-        if let Some(parent) = path.parent() {
+        // Collect patch contents while the chain commits are still readable.
+        let series_dir = series_path
+            .parent()
+            .ok_or_else(|| "series file has no parent directory".to_string())?;
+        let mut patch_writes: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+        for ((commit, _), entry) in chain.iter().zip(parsed_entries.iter()) {
+            if let EntryKind::Patch { path } = &entry.kind {
+                let parent = store
+                    .get_commit_async(&commit.parent_ids()[0])
+                    .await
+                    .map_err(|e| format!("read parent commit: {e}"))?;
+                let diff = export_commit_diff(&store, &parent.tree(), &commit.tree()).await?;
+                let body = description_body(commit.description());
+                let content = if body.is_empty() {
+                    diff
+                } else {
+                    let mut out = body.into_bytes();
+                    out.extend_from_slice(b"\n\n");
+                    out.extend_from_slice(&diff);
+                    out
+                };
+                let patch_path = safe_join(series_dir, path)?;
+                patch_writes.push((patch_path, content));
+            }
+        }
+
+        let mut updated_series = new_lines.join("\n");
+        if !updated_series.is_empty() {
+            updated_series.push('\n');
+        }
+
+        // Move working copy back onto the base tree (removing vendored/exec files
+        // and applied patch changes), preserving the existing @ commit when it is
+        // the normal working commit above the pipeline.
+        let base_id = base_commit.id().clone();
+        if working_tip.is_some() {
+            session.reset_working_onto(&base_commit).await?;
+        } else {
+            session.new_working_commit_on(&base_commit).await?;
+        }
+
+        let mut commit_ids: Vec<CommitId> = chain.iter().map(|(c, _)| c.id().clone()).collect();
+        if let Some(tip) = &working_tip {
+            if !commit_ids.contains(tip.id()) {
+                commit_ids.push(tip.id().clone());
+            }
+        }
+        session.hide_commits(&commit_ids);
+
+        for (path, bytes) in patch_writes {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("create {}: {e}", parent.display()))?;
+            }
+            fs::write(&path, bytes).map_err(|e| format!("write {}: {e}", path.display()))?;
+        }
+        if let Some(parent) = series_path.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("create {}: {e}", parent.display()))?;
         }
-        fs::write(&path, bytes).map_err(|e| format!("write {}: {e}", path.display()))?;
-    }
-    if let Some(parent) = series_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("create {}: {e}", parent.display()))?;
-    }
-    fs::write(&series_path, updated_series)
-        .map_err(|e| format!("write {}: {e}", series_path.display()))?;
-    // Place the popped result (updated patch files + series) into the working
-    // commit @ for the user to review/commit.
-    app.snapshot().await?;
+        fs::write(&series_path, updated_series)
+            .map_err(|e| format!("write {}: {e}", series_path.display()))?;
+        // Place the popped result (updated patch files + series) into the working
+        // commit @ for the user to review/commit.
+        session.snapshot_working().await?;
 
-    println!(
-        "popped {} pipeline commits; @ is back on top of {} with the popped patch/series changes as working-copy edits",
-        chain.len(),
-        base_id.hex()
-    );
-    Ok(())
+        Ok((chain.len(), base_id))
+    }
+    .await;
+
+    match result {
+        Ok((count, base_id)) => {
+            let description = format!("jjpatch: pop {} entries", count);
+            session.finish(&description).await?;
+            println!(
+                "popped {} pipeline commits; @ is back on top of {} with the popped patch/series changes as working-copy edits",
+                count,
+                base_id.hex()
+            );
+            Ok(())
+        }
+        Err(err) => match session.abort().await {
+            Ok(()) => Err(format!("{err}\npop failed; nothing was recorded")),
+            Err(abort_err) => Err(format!("{err}\nrestore working copy failed: {abort_err}")),
+        },
+    }
 }
 
 async fn cmd_status(app: &mut App, series_opt: Option<&str>) -> Result<()> {
@@ -1162,65 +1187,89 @@ async fn cmd_status(app: &mut App, series_opt: Option<&str>) -> Result<()> {
     let text = fs::read_to_string(&series_path)
         .map_err(|e| format!("read {}: {e}", series_path.display()))?;
     let entries = parse_series(&text)?;
-    app.snapshot().await?;
-    let at = app.wc_commit().await?;
-    let desc = first_line(at.description()).to_string();
-    let empty = at
-        .is_empty(app.repo.index())
-        .await
-        .map_err(|e| format!("check if commit is empty: {e}"))?;
-    println!("repo: {}", app.root.display());
-    println!(
-        "series: {} ({} directives)",
-        series_path.display(),
-        entries.len()
-    );
-    println!("@ commit: {}", at.id().hex());
-    println!("@ change: {}", at.change_id().reverse_hex());
-    println!("@ empty: {empty}");
-    println!("@ description: {desc}");
-    if is_marker(&desc) {
-        println!("state: applied (legacy: working copy is a pipeline commit)");
-    } else if at.parent_ids().len() == 1 {
-        let parent = app
-            .repo
-            .store()
-            .get_commit_async(&at.parent_ids()[0])
+    let root = app.root.clone();
+    let name = app.workspace_name();
+    let repo = app.repo.clone();
+    let session = Session::start(&mut app.workspace, root.clone(), repo, name).await?;
+
+    let result: Result<()> = async {
+        let at = session.working.clone();
+        let desc = first_line(at.description()).to_string();
+        let repo = session.tx.repo();
+        let empty = at
+            .is_empty(repo.index())
             .await
-            .map_err(|e| format!("read parent commit: {e}"))?;
-        if is_marker(first_line(parent.description())) {
-            println!("state: applied (pipeline ends at @-; working copy is @)");
+            .map_err(|e| format!("check if commit is empty: {e}"))?;
+        println!("repo: {}", root.display());
+        println!(
+            "series: {} ({} directives)",
+            series_path.display(),
+            entries.len()
+        );
+        println!("@ commit: {}", at.id().hex());
+        println!("@ change: {}", at.change_id().reverse_hex());
+        println!("@ empty: {empty}");
+        println!("@ description: {desc}");
+        if is_marker(&desc) {
+            println!("state: applied (legacy: working copy is a pipeline commit)");
+        } else if at.parent_ids().len() == 1 {
+            let parent = repo
+                .store()
+                .get_commit_async(&at.parent_ids()[0])
+                .await
+                .map_err(|e| format!("read parent commit: {e}"))?;
+            if is_marker(first_line(parent.description())) {
+                println!("state: applied (pipeline ends at @-; working copy is @)");
+            } else {
+                println!("state: base/clean");
+            }
         } else {
             println!("state: base/clean");
         }
-    } else {
-        println!("state: base/clean");
+        Ok(())
     }
-    Ok(())
+    .await;
+
+    match result {
+        Ok(()) => {
+            if session.has_changes() {
+                session.finish("jjpatch: snapshot working copy").await?;
+            } else {
+                session.release().await?;
+            }
+            Ok(())
+        }
+        Err(err) => match session.abort().await {
+            Ok(()) => Err(err),
+            Err(abort_err) => Err(format!("{err}\nrestore working copy failed: {abort_err}")),
+        },
+    }
 }
 
-// ---------------------------------------------------------------------------
-// Revset resolution for --base
-// ---------------------------------------------------------------------------
-
-async fn resolve_single_rev(app: &App, rev: &str) -> Result<CommitId> {
+async fn evaluate_revset(
+    repo: &dyn Repo,
+    root: &Path,
+    user_email: &str,
+    ws_name: &WorkspaceNameBuf,
+    rev: &str,
+    limit: Option<usize>,
+) -> Result<Vec<CommitId>> {
     let extensions = Arc::new(RevsetExtensions::new());
     let aliases = RevsetAliasesMap::new();
     let fileset_aliases = FilesetAliasesMap::new();
     let ui_paths = RepoPathUiConverter::Fs {
-        cwd: app.root.clone(),
-        base: app.root.clone(),
+        cwd: root.to_path_buf(),
+        base: root.to_path_buf(),
     };
-    let ws_name = app.workspace_name();
     let ws_ctx = RevsetWorkspaceContext {
         path_converter: &ui_paths,
-        workspace_name: &ws_name,
+        workspace_name: ws_name,
     };
     let now = jiff::Timestamp::now().to_zoned_datetime(jiff::tz::TimeZone::UTC);
     let context = RevsetParseContext {
         aliases_map: &aliases,
         local_variables: HashMap::new(),
-        user_email: app.workspace.settings().user_email(),
+        user_email,
         current_time: now,
         default_ignored_remote: None,
         fileset_aliases_map: &fileset_aliases,
@@ -1231,10 +1280,10 @@ async fn resolve_single_rev(app: &App, rev: &str) -> Result<CommitId> {
     let expr = jj_lib::revset::parse(&mut diagnostics, rev, &context)
         .map_err(|e| format!("invalid revision {rev:?}: {e}"))?;
     let id_prefix_context = IdPrefixContext::new(extensions.clone());
-    let resolver = SymbolResolver::new(app.repo.as_ref(), &extensions.symbol_resolvers())
+    let resolver = SymbolResolver::new(repo, &extensions.symbol_resolvers())
         .with_id_prefix_context(&id_prefix_context);
     let resolved = expr
-        .resolve_user_expression(app.repo.as_ref(), &resolver)
+        .resolve_user_expression(repo, &resolver)
         .await
         .map_err(|e| format!("resolve revision {rev:?}: {e}"))?;
     let revset = resolved
@@ -1244,24 +1293,29 @@ async fn resolve_single_rev(app: &App, rev: &str) -> Result<CommitId> {
     let mut ids = Vec::new();
     while let Some(id) = stream.next().await {
         ids.push(id.map_err(|e| format!("evaluate revision {rev:?}: {e}"))?);
-        if ids.len() > 10 {
-            break;
-        }
-    }
-    match ids.len() {
-        0 => Err(format!("revision {rev:?} resolved to no commits")),
-        1 => Ok(ids.pop().unwrap()),
-        n => {
-            if n > 10 {
-                Err(format!(
-                    "revision {rev:?} resolved to multiple commits (expected exactly 1)"
-                ))
-            } else {
-                Err(format!(
-                    "revision {rev:?} resolved to multiple commits (expected exactly 1)"
-                ))
+        if let Some(limit) = limit {
+            if ids.len() >= limit {
+                break;
             }
         }
+    }
+    Ok(ids)
+}
+
+async fn resolve_single_rev(
+    repo: &dyn Repo,
+    root: &Path,
+    user_email: &str,
+    ws_name: &WorkspaceNameBuf,
+    rev: &str,
+) -> Result<CommitId> {
+    let ids = evaluate_revset(repo, root, user_email, ws_name, rev, Some(11)).await?;
+    match ids.len() {
+        0 => Err(format!("revision {rev:?} resolved to no commits")),
+        1 => Ok(ids[0].clone()),
+        _ => Err(format!(
+            "revision {rev:?} resolved to multiple commits (expected exactly 1)"
+        )),
     }
 }
 
@@ -1514,6 +1568,8 @@ fn commit_description(line: &str, body: Option<&str>) -> String {
     }
 }
 
+/// Trailer key attached to every jjpatch intermediate commit, binding it to
+/// the workspace that created it.
 /// Extracts the body of a commit description, dropping the first line and at
 /// most one leading blank separator line (the format produced by apply).
 fn description_body(desc: &str) -> String {
@@ -1525,6 +1581,13 @@ fn description_body(desc: &str) -> String {
 fn is_marker(desc: &str) -> bool {
     let t = desc.trim();
     t.starts_with("[VENDOR] ") || t.starts_with("[EXEC] ") || t.starts_with("[PATCH] ")
+}
+
+fn is_colocated_git(store: &Arc<Store>, root: &Path) -> bool {
+    match jj_lib::git::get_git_backend(store) {
+        Ok(backend) => backend.open_git_repo_at_workdir(root).is_ok(),
+        Err(_) => false,
+    }
 }
 
 fn validate_relative_str(rel: &str) -> Result<()> {
@@ -1563,3 +1626,4 @@ fn safe_join(base: &Path, rel: &str) -> Result<PathBuf> {
     }
     Ok(out)
 }
+

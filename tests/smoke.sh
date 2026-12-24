@@ -3,7 +3,7 @@
 set -euo pipefail
 
 JJPATCH="${JJPATCH:-$(cd "$(dirname "$0")/.." && pwd)/target/debug/jjpatch}"
-WORK=$(mktemp -d)
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/jjpatch-smoke.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
 export JJPATCH_CACHE="$WORK/cache"
 export JJ_CONFIG="$WORK/jjconfig.toml"
@@ -186,5 +186,61 @@ jj commit --quiet -m base
 check "$(jj log --no-graph -r @- -T 'description.first_line()')" "[VENDOR] third/foo $WORK/upstream@$UP" "vendor alias marker"
 "$JJPATCH" exec 'echo alias > alias.txt' >/dev/null
 check "$(cat alias.txt)" "alias" "exec alias file"
+
+# ---------------------------------------------------------------------------
+# F. each command records exactly one operation; failures record none
+# ---------------------------------------------------------------------------
+new_repo "$WORK/op_root"
+printf 'old\n' > f.txt
+printf 'root\n' > README.md
+mkdir -p patches
+cat > patches/0001-change.patch <<'EOF'
+--- a/f.txt
++++ b/f.txt
+@@ -1 +1 @@
+-old
++new
+EOF
+cat > patches/series <<'EOF'
+[PATCH] 0001-change.patch
+[EXEC] printf 'exec\n' > extra.txt
+EOF
+jj commit --quiet -m base
+ops() { jj op log --no-graph -T 'id.short() ++ "\n"' | wc -l | tr -d ' '; }
+BEFORE=$(ops)
+"$JJPATCH" apply >/dev/null
+check "$(ops)" "$((BEFORE + 1))" "apply records exactly one operation"
+check "$(cat f.txt)" "new" "apply added patch"
+[ -e extra.txt ] || fail "apply did run exec"
+
+# A single jj undo reverts the whole apply.
+jj undo >/dev/null 2>&1
+check "$(cat f.txt)" "old" "single undo reverts the whole apply"
+[ ! -e extra.txt ] || fail "single undo should remove exec output"
+
+# A failed apply records no operation and restores the working copy.
+printf '[EXEC] false\n' > patches/fail-series
+# Let jj snapshot the new file first so the working copy is clean relative to
+# the repository before measuring what a failed apply records.
+jj status >/dev/null 2>&1
+BEFORE=$(ops)
+if "$JJPATCH" apply --series patches/fail-series >/dev/null 2>"$WORK/op_fail.err"; then
+  fail "failing exec should fail"
+fi
+check "$(ops)" "$BEFORE" "failed apply records no operation"
+check "$(cat f.txt)" "old" "failed apply restores working copy"
+
+# eval records one operation.
+BEFORE=$(ops)
+"$JJPATCH" eval '[EXEC] printf "eval\n" > eval.txt' >/dev/null
+check "$(ops)" "$((BEFORE + 1))" "eval records exactly one operation"
+check "$(cat eval.txt)" "eval" "eval ran"
+
+# pop records one operation (including writing exported patches into @).
+BEFORE=$(ops)
+"$JJPATCH" pop --series patches/series >/dev/null
+check "$(ops)" "$((BEFORE + 1))" "pop records exactly one operation"
+check "$(cat f.txt)" "old" "pop restored base tree"
+[ ! -e extra.txt ] || fail "pop should remove exec output"
 
 echo "smoke tests passed"

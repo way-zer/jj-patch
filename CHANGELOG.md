@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- `apply`, `pop`, `eval`, `vendor`, and `exec` now stage all repository and
+  working-copy changes (including the initial snapshot and intermediate
+  pipeline commits) in a single jj transaction and commit exactly one jj
+  operation. `jj undo` / `jj op restore` reverts the whole command.
+- Failed commands now discard the staged transaction and restore the working
+  copy without recording any operation, so the operation log and visible
+  history are left unchanged.
+- A process killed mid-command cannot roll back; the working tree may contain
+  partially applied files with no recorded operation. `jj restore` resets the
+  working copy.
+- The workspace working-copy lock is held for the whole command; `[EXEC]`
+  commands must not invoke `jj` or `jjpatch` on the same workspace.
+- In colocated Git repositories, Git HEAD/index reset and ref export now happen
+  inside the command's transaction, so the next `jj` command does not need to
+  record a separate `export git refs` operation.
+
 ## 0.2.3
 
 ### Changed
