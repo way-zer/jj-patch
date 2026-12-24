@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
 
 ### Added
 
@@ -44,16 +44,16 @@
   strict patch application as `apply`, resolving the patch path relative to
   the series file directory and requiring `--series` (or the default series
   file) to exist.
-
 - Intermediate commits now carry a `Jjpatch-Workspace: <name>` description
   trailer binding them to the workspace that created them. `jj log` still
   shows the directive as the first line, and `pop` strips the marker when
   exporting patch descriptions.
-- New `jjpatch clean [--workspace <name>] [--all]` command hides orphaned
-  temporary chains: by default only markers bound to the current workspace,
-  with `--workspace` for another workspace and `--all` for every marker
-  (including legacy description-only pipeline commits). Working-copy commits
-  and active chains stay untouched, and cleanup records one jj operation.
+- New `jjpatch clean [--workspace <name>] [--all]` command abandons orphaned
+  temporary chains: by default markers bound to the current workspace, with
+  `--workspace` for another workspace and `--all` for every marker (including
+  legacy description-only pipeline commits). Active chains of every workspace
+  and working-copy commits stay untouched, and cleanup records one jj
+  operation.
 
 ### Changed
 
