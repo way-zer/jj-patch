@@ -243,4 +243,52 @@ check "$(ops)" "$((BEFORE + 1))" "pop records exactly one operation"
 check "$(cat f.txt)" "old" "pop restored base tree"
 [ ! -e extra.txt ] || fail "pop should remove exec output"
 
+# ---------------------------------------------------------------------------
+# G. workspace marker, pop stripping, and clean of orphaned chains
+# ---------------------------------------------------------------------------
+new_repo "$WORK/mark_root"
+printf 'old\n' > f.txt
+mkdir -p patches
+cat > patches/0001-change.patch <<'EOF'
+preamble line
+
+--- a/f.txt
++++ b/f.txt
+@@ -1 +1 @@
+-old
++new
+EOF
+printf '[PATCH] 0001-change.patch\n' > patches/series
+jj commit --quiet -m base
+BASE=$(jj log --no-graph -r @- -T 'commit_id')
+"$JJPATCH" apply >/dev/null
+check "$(jj log --no-graph -r @- -T 'description.first_line()')" "[PATCH] 0001-change.patch" "marker directive stays first line"
+jj log --no-graph -r @- -T 'description' | grep -q '^Jjpatch-Workspace: default$' || fail "missing workspace marker trailer on intermediate commit"
+
+# clean on the active chain must not hide anything.
+"$JJPATCH" clean >/dev/null
+check "$(jj log --no-graph -r @- -T 'description.first_line()')" "[PATCH] 0001-change.patch" "clean keeps active chain"
+
+"$JJPATCH" pop >/dev/null
+grep -q '^preamble line$' patches/0001-change.patch || fail "pop lost patch preamble"
+! grep -q 'Jjpatch-Workspace' patches/0001-change.patch || fail "pop left marker in patch file"
+check "$(cat patches/series)" "[PATCH] 0001-change.patch" "pop series has no marker"
+jj commit --quiet -m 'update patches'
+
+# Create an orphaned marked chain: move @ to the base and abandon the old
+# working commit so the pipeline commit becomes a visible head.
+"$JJPATCH" apply >/dev/null
+OLD_AT=$(jj log --no-graph -r @ -T 'commit_id')
+jj new "$BASE" >/dev/null 2>&1
+jj abandon "$OLD_AT" >/dev/null 2>&1
+check "$(jj log --no-graph -r 'description(substring:"Jjpatch-Workspace: default")' -T 'change_id ++ "\n"' | wc -l | tr -d ' ')" "1" "orphan marker visible before clean"
+BEFORE=$(ops)
+"$JJPATCH" clean --workspace other >/dev/null
+check "$(ops)" "$BEFORE" "clean with nothing to hide records no operation"
+check "$(jj log --no-graph -r 'description(substring:"Jjpatch-Workspace: default")' -T 'change_id ++ "\n"' | wc -l | tr -d ' ')" "1" "clean --workspace other leaves markers"
+BEFORE=$(ops)
+"$JJPATCH" clean --workspace default >/dev/null
+check "$(ops)" "$((BEFORE + 1))" "clean records exactly one operation"
+check "$(jj log --no-graph -r 'description(substring:"Jjpatch-Workspace: default")' -T 'change_id ++ "\n"' | wc -l | tr -d ' ')" "0" "clean hides orphaned workspace markers"
+
 echo "smoke tests passed"

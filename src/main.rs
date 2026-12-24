@@ -48,7 +48,7 @@ use jj_lib::workspace::WorkingCopyFreshness;
 use jj_lib::workspace::Workspace;
 use jj_lib::working_copy::SnapshotOptions;
 
-const BASIC_HELP: &str = "usage:\n  jjpatch apply [--series <path>] [--base <rev>]\n  jjpatch pop [--series <path>]\n  jjpatch status [--series <path>]\n  jjpatch eval '<directive>'\n  jjpatch vendor <dir> <repo[@<rev>]>\n  jjpatch exec <shell command...>";
+const BASIC_HELP: &str = "usage:\n  jjpatch apply [--series <path>] [--base <rev>]\n  jjpatch pop [--series <path>]\n  jjpatch status [--series <path>]\n  jjpatch clean [--workspace <name>] [--all]\n  jjpatch eval '<directive>'\n  jjpatch vendor <dir> <repo[@<rev>]>\n  jjpatch exec <shell command...>";
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -139,6 +139,8 @@ async fn run() -> Result<()> {
 
     let mut series_opt: Option<String> = None;
     let mut base_opt: Option<String> = None;
+    let mut workspace_opt: Option<String> = None;
+    let mut all_workspaces = false;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -158,6 +160,17 @@ async fn run() -> Result<()> {
                         .clone(),
                 );
             }
+            "--workspace" if command == "clean" => {
+                i += 1;
+                workspace_opt = Some(
+                    args.get(i)
+                        .ok_or_else(|| "--workspace requires a name".to_string())?
+                        .clone(),
+                );
+            }
+            "--all" if command == "clean" => {
+                all_workspaces = true;
+            }
             "-h" | "--help" => {
                 println!("{BASIC_HELP}");
                 return Ok(());
@@ -172,6 +185,7 @@ async fn run() -> Result<()> {
         "apply" => cmd_apply(&mut app, series_opt.as_deref(), base_opt.as_deref()).await,
         "pop" => cmd_pop(&mut app, series_opt.as_deref()).await,
         "status" => cmd_status(&mut app, series_opt.as_deref()).await,
+        "clean" => cmd_clean(&mut app, workspace_opt.as_deref(), all_workspaces).await,
         other => Err(format!("unknown command: {other}\n{BASIC_HELP}")),
     }
 }
@@ -647,6 +661,10 @@ impl<'a> Session<'a> {
         self.tx.repo().has_changes()
     }
 
+    fn workspace(&self) -> &str {
+        self.name.as_str()
+    }
+
     /// Commits the staged transaction as one jj operation and finishes the
     /// working-copy update.
     async fn finish(mut self, description: &str) -> Result<Arc<ReadonlyRepo>> {
@@ -739,7 +757,7 @@ async fn eval_entry(app: &mut App, entry: &Entry) -> Result<()> {
 
     let result: Result<(String, String)> = async {
         let working = session.working.clone();
-        if is_marker(first_line(working.description())) {
+        if is_marker(working.description()) {
             return Err(
                 "working copy @ is a legacy pipeline commit; run `jjpatch pop` first".to_string(),
             );
@@ -771,7 +789,8 @@ async fn eval_entry(app: &mut App, entry: &Entry) -> Result<()> {
         let (force, body, line) =
             apply_entry(&root, &root, entry, Some(&preloaded_patches)).await?;
         let tree = session.snapshot_tree(force.as_ref()).await?;
-        let description = commit_description(&line, body.as_deref());
+        let description =
+            with_marker(&commit_description(&line, body.as_deref()), session.workspace());
         let marker = session.rewrite(&temp, Some(tree), Some(description)).await?;
         let marker_change = marker.change_id().reverse_hex();
         session.rebase_working_onto(&marker).await?;
@@ -813,8 +832,7 @@ async fn cmd_apply(
 
     let result: Result<()> = async {
         let working = session.working.clone();
-        let initial_desc = first_line(working.description()).to_string();
-        if is_marker(&initial_desc) {
+        if is_marker(working.description()) {
             return Err(
                 "working copy @ is already a pipeline commit; run `jjpatch pop` first"
                     .to_string(),
@@ -828,7 +846,7 @@ async fn cmd_apply(
                 .get_commit_async(&working.parent_ids()[0])
                 .await
                 .map_err(|e| format!("read parent commit: {e}"))?;
-            if is_marker(first_line(parent.description())) {
+            if is_marker(parent.description()) {
                 return Err(
                     "pipeline already ends at @-; run `jjpatch pop` first or pass --base"
                         .to_string(),
@@ -912,7 +930,8 @@ async fn apply_entries(
         let (force, body, line) =
             apply_entry(root, series_dir, entry, Some(&preloaded_patches)).await?;
         let tree = session.snapshot_tree(force.as_ref()).await?;
-        let description = commit_description(&line, body.as_deref());
+        let description =
+            with_marker(&commit_description(&line, body.as_deref()), session.workspace());
         cur = session
             .rewrite(&temp, Some(tree), Some(description))
             .await?;
@@ -1024,10 +1043,9 @@ async fn cmd_pop(app: &mut App, series_opt: Option<&str>) -> Result<()> {
 
     let result: Result<(usize, CommitId)> = async {
         let at = session.working.clone();
-        let at_desc = first_line(at.description()).to_string();
         let chain_start;
         let working_tip;
-        if is_marker(&at_desc) {
+        if is_marker(at.description()) {
             // Legacy state: the working-copy commit itself is a pipeline commit.
             chain_start = at.clone();
             working_tip = None;
@@ -1041,7 +1059,7 @@ async fn cmd_pop(app: &mut App, series_opt: Option<&str>) -> Result<()> {
                 .get_commit_async(&at.parent_ids()[0])
                 .await
                 .map_err(|e| format!("read parent commit: {e}"))?;
-            if !is_marker(first_line(parent.description())) {
+            if !is_marker(parent.description()) {
                 return Err(
                     "working copy @ has no pipeline commit at @-; nothing to pop".to_string(),
                 );
@@ -1059,7 +1077,7 @@ async fn cmd_pop(app: &mut App, series_opt: Option<&str>) -> Result<()> {
         let mut cur = chain_start;
         let base_commit;
         loop {
-            let cur_desc = first_line(cur.description()).to_string();
+            let cur_desc = cur.description().to_string();
             if !is_marker(&cur_desc) {
                 return Err("internal error: chain walk lost marker".to_string());
             }
@@ -1075,7 +1093,7 @@ async fn cmd_pop(app: &mut App, series_opt: Option<&str>) -> Result<()> {
                 .get_commit_async(&parent_id)
                 .await
                 .map_err(|e| format!("read pipeline commit: {e}"))?;
-            if is_marker(first_line(parent.description())) {
+            if is_marker(parent.description()) {
                 cur = parent;
             } else {
                 base_commit = parent;
@@ -1088,7 +1106,8 @@ async fn cmd_pop(app: &mut App, series_opt: Option<&str>) -> Result<()> {
         let mut new_lines = Vec::new();
         let mut parsed_entries = Vec::new();
         for (_, desc) in &chain {
-            let line = desc.trim().to_string();
+            let logical = strip_marker(desc);
+            let line = first_line(&logical).trim().to_string();
             let entry = parse_directive(&line)?;
             new_lines.push(line);
             parsed_entries.push(entry);
@@ -1210,7 +1229,7 @@ async fn cmd_status(app: &mut App, series_opt: Option<&str>) -> Result<()> {
         println!("@ change: {}", at.change_id().reverse_hex());
         println!("@ empty: {empty}");
         println!("@ description: {desc}");
-        if is_marker(&desc) {
+        if is_marker(at.description()) {
             println!("state: applied (legacy: working copy is a pipeline commit)");
         } else if at.parent_ids().len() == 1 {
             let parent = repo
@@ -1218,7 +1237,7 @@ async fn cmd_status(app: &mut App, series_opt: Option<&str>) -> Result<()> {
                 .get_commit_async(&at.parent_ids()[0])
                 .await
                 .map_err(|e| format!("read parent commit: {e}"))?;
-            if is_marker(first_line(parent.description())) {
+            if is_marker(parent.description()) {
                 println!("state: applied (pipeline ends at @-; working copy is @)");
             } else {
                 println!("state: base/clean");
@@ -1245,6 +1264,114 @@ async fn cmd_status(app: &mut App, series_opt: Option<&str>) -> Result<()> {
         },
     }
 }
+
+async fn cmd_clean(
+    app: &mut App,
+    workspace_opt: Option<&str>,
+    all_workspaces: bool,
+) -> Result<()> {
+    let root = app.root.clone();
+    let name = app.workspace_name();
+    let repo = app.repo.clone();
+    let user_email = app.user_email.clone();
+    let current_workspace = name.as_str().to_string();
+    let target = workspace_opt.map(str::to_string);
+    let mut session =
+        Session::start(&mut app.workspace, root.clone(), repo, name.clone()).await?;
+
+    let result: Result<(usize, usize)> = async {
+        let expr = if all_workspaces {
+            format!(
+                r#"description(substring:"{WORKSPACE_MARKER_KEY}:") | description(substring:"[VENDOR] ") | description(substring:"[EXEC] ") | description(substring:"[PATCH] ")"#
+            )
+        } else {
+            let ws = target.as_deref().unwrap_or(&current_workspace);
+            let escaped = escape_revset_string(ws);
+            format!(r#"description(substring:"{WORKSPACE_MARKER_KEY}: {escaped}")"#)
+        };
+        let ids = evaluate_revset(
+            &*session.tx.repo(),
+            &root,
+            &user_email,
+            &name,
+            &expr,
+            None,
+        )
+        .await?;
+        let store = session.tx.repo().store().clone();
+        let wanted = target.as_deref().unwrap_or(&current_workspace);
+        let mut heads_to_hide = Vec::new();
+        let mut matched = 0usize;
+        for id in ids {
+            let commit = store
+                .get_commit_async(&id)
+                .await
+                .map_err(|e| format!("read commit: {e}"))?;
+            let desc = commit.description().to_string();
+            let matches = if all_workspaces {
+                is_marker(&desc)
+            } else {
+                // Only commits explicitly bound to the requested workspace are
+                // cleaned; legacy description-only markers have no binding.
+                marker_workspace(&desc).as_deref() == Some(wanted)
+            };
+            if !matches {
+                continue;
+            }
+            matched += 1;
+            let repo = session.tx.repo();
+            if repo.view().is_wc_commit_id(&id) {
+                // Never hide a workspace's working-copy commit.
+                continue;
+            }
+            if repo.view().heads().contains(&id) {
+                heads_to_hide.push(id);
+            }
+        }
+        let hidden = heads_to_hide.len();
+        for id in &heads_to_hide {
+            session.tx.repo_mut().remove_head(id);
+        }
+        Ok((matched, hidden))
+    }
+    .await;
+
+    match result {
+        Ok((matched, hidden)) => {
+            let label = if all_workspaces {
+                "all workspaces".to_string()
+            } else {
+                format!(
+                    "workspace {:?}",
+                    target.as_deref().unwrap_or(&current_workspace)
+                )
+            };
+            if hidden == 0 {
+                session.release().await?;
+                println!(
+                    "no visible jjpatch temporary chains to clean for {label} ({matched} marked commits are still in use)"
+                );
+            } else {
+                session
+                    .finish(&format!("jjpatch: clean {label}"))
+                    .await?;
+                println!(
+                    "hid {} temporary chain head(s) for {label} ({matched} marked commits matched)",
+                    hidden
+                );
+            }
+            Ok(())
+        }
+        Err(err) => match session.abort().await {
+            Ok(()) => Err(format!("{err}\nclean failed; nothing was recorded")),
+            Err(abort_err) => Err(format!("{err}\nrestore working copy failed: {abort_err}")),
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Revset resolution for --base
+// ---------------------------------------------------------------------------
 
 async fn evaluate_revset(
     repo: &dyn Repo,
@@ -1570,17 +1697,60 @@ fn commit_description(line: &str, body: Option<&str>) -> String {
 
 /// Trailer key attached to every jjpatch intermediate commit, binding it to
 /// the workspace that created it.
+const WORKSPACE_MARKER_KEY: &str = "Jjpatch-Workspace";
+
+fn with_marker(description: &str, workspace: &str) -> String {
+    let description = description.trim_end_matches('\n');
+    let marker = format!("{WORKSPACE_MARKER_KEY}: {workspace}");
+    if description.is_empty() {
+        marker
+    } else {
+        format!("{description}\n\n{marker}")
+    }
+}
+
+fn marker_workspace(desc: &str) -> Option<String> {
+    jj_lib::trailer::parse_description_trailers(desc)
+        .into_iter()
+        .find(|trailer| trailer.key == WORKSPACE_MARKER_KEY)
+        .map(|trailer| trailer.value)
+}
+
+/// Removes the trailing jjpatch workspace marker paragraph from a description.
+fn strip_marker(desc: &str) -> String {
+    let trimmed = desc.trim_end_matches('\n');
+    if marker_workspace(desc).is_none() {
+        return trimmed.to_string();
+    }
+    if let Some((head, tail)) = trimmed.rsplit_once("\n\n") {
+        let marker_prefix = format!("{WORKSPACE_MARKER_KEY}:");
+        if !tail.is_empty()
+            && tail
+                .lines()
+                .all(|line| line.trim_start().starts_with(&marker_prefix))
+        {
+            return head.trim_end_matches('\n').to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+fn is_legacy_marker(desc: &str) -> bool {
+    let t = first_line(desc).trim();
+    t.starts_with("[VENDOR] ") || t.starts_with("[EXEC] ") || t.starts_with("[PATCH] ")
+}
+
 /// Extracts the body of a commit description, dropping the first line and at
 /// most one leading blank separator line (the format produced by apply).
 fn description_body(desc: &str) -> String {
+    let desc = strip_marker(desc);
     let rest = desc.split_once('\n').map(|(_, rest)| rest).unwrap_or("");
     let rest = rest.strip_prefix('\n').unwrap_or(rest);
     rest.trim_end_matches('\n').to_string()
 }
 
 fn is_marker(desc: &str) -> bool {
-    let t = desc.trim();
-    t.starts_with("[VENDOR] ") || t.starts_with("[EXEC] ") || t.starts_with("[PATCH] ")
+    marker_workspace(desc).is_some() || is_legacy_marker(desc)
 }
 
 fn is_colocated_git(store: &Arc<Store>, root: &Path) -> bool {
@@ -1588,6 +1758,10 @@ fn is_colocated_git(store: &Arc<Store>, root: &Path) -> bool {
         Ok(backend) => backend.open_git_repo_at_workdir(root).is_ok(),
         Err(_) => false,
     }
+}
+
+fn escape_revset_string(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 fn validate_relative_str(rel: &str) -> Result<()> {
@@ -1627,3 +1801,42 @@ fn safe_join(base: &Path, rel: &str) -> Result<PathBuf> {
     Ok(out)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workspace_marker_round_trip() {
+        let description = with_marker(
+            &commit_description("[PATCH] 0001-change.patch", Some("preamble line")),
+            "default",
+        );
+        assert_eq!(marker_workspace(&description).as_deref(), Some("default"));
+        assert_eq!(description_body(&description), "preamble line");
+        assert_eq!(
+            strip_marker(&description),
+            "[PATCH] 0001-change.patch\n\npreamble line"
+        );
+        assert_eq!(
+            first_line(&strip_marker(&description)),
+            "[PATCH] 0001-change.patch"
+        );
+        assert!(is_marker(&description));
+    }
+
+    #[test]
+    fn marker_survives_description_edit() {
+        let description = with_marker("edited description", "default");
+        assert!(is_marker(&description));
+        assert_eq!(marker_workspace(&description).as_deref(), Some("default"));
+        assert_eq!(strip_marker(&description), "edited description");
+    }
+
+    #[test]
+    fn legacy_marker_has_no_workspace_binding() {
+        let description = commit_description("[EXEC] true", None);
+        assert!(is_marker(&description));
+        assert_eq!(marker_workspace(&description), None);
+        assert_eq!(strip_marker(&description), "[EXEC] true");
+    }
+}

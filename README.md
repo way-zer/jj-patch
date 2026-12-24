@@ -44,6 +44,7 @@ It reads an ordered `series` file containing:
 jjpatch apply [--series <path>] [--base <rev>]
 jjpatch pop [--series <path>]
 jjpatch status [--series <path>]
+jjpatch clean [--workspace <name>] [--all]
 jjpatch eval '<directive>'
 jjpatch vendor <dir> <repo[@<rev>]>
 jjpatch exec <shell command...>
@@ -70,6 +71,13 @@ jjpatch eval '[VENDOR] third/foo /path/to/repo@<rev>'
 and `eval '[EXEC] ...'`. All single-step commands exit non-zero on error.
 
 `--series` defaults to `<repo>/patches/series`.
+
+Every intermediate commit created by `apply`/`eval`/`vendor`/`exec` carries a
+`Jjpatch-Workspace: <workspace-name>` trailer in its description, binding it to
+the jj workspace that created it. The directive line stays the first line, and
+`pop` strips the marker when it writes the quahog preamble back to a patch
+file. `pop` and `status` recognize both marked commits and older
+description-only (first-line `[VENDOR]`/`[EXEC]`/`[PATCH]`) pipeline commits.
 
 Each `apply`, `pop`, `eval`, `vendor`, and `exec` command stages its
 working-copy snapshot, pipeline commits, and final view update in a single jj
@@ -163,6 +171,18 @@ Prints repo/series info and whether the current `@` is a pipeline commit. It
 snapshots the working copy first, recording a `jjpatch: snapshot working copy`
 operation only if there were uncommitted changes.
 
+### clean
+
+Hides orphaned jjpatch temporary chains. With no options it targets temporary
+commits marked with the current workspace name; `--workspace <name>` targets
+another workspace's markers, and `--all` targets every marked commit, including
+older description-only (unbound) pipeline commits.
+
+Only commits that are visible DAG heads are hidden; marked commits that are
+still ancestors of a visible commit (the active pipeline ending at `@-`) or
+that are a workspace's working-copy commit are never touched. The cleanup is
+recorded as one jj operation.
+
 ## Building
 
 Requires Rust 1.100.1 (see `rust-toolchain.toml`):
@@ -172,6 +192,6 @@ cargo build --release --locked
 ```
 
 `tests/smoke.sh` exercises apply/pop/re-apply, eval, vendor caching, patch
-conflicts, rollback, and single-operation records.
+conflicts, rollback, single-operation records, workspace markers, and `clean`.
 It uses `jj` and `git` only to set up test repositories and inspect the
 result, not to run `jjpatch`.

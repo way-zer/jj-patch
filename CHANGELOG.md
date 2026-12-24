@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Added
+
+- Intermediate commits now carry a `Jjpatch-Workspace: <name>` description
+  trailer binding them to the workspace that created them. `jj log` still
+  shows the directive as the first line, and `pop` strips the marker when
+  exporting patch descriptions.
+- New `jjpatch clean [--workspace <name>] [--all]` command hides orphaned
+  temporary chains: by default only markers bound to the current workspace,
+  with `--workspace` for another workspace and `--all` for every marker
+  (including legacy description-only pipeline commits). Working-copy commits
+  and active chains stay untouched, and cleanup records one jj operation.
+
 ### Changed
 
 - `apply`, `pop`, `eval`, `vendor`, and `exec` now stage all repository and
