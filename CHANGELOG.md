@@ -4,6 +4,21 @@
 
 ### Added
 
+- `apply`, `eval` (including `--replace`), and `vendor-rebase` now abandon
+  stray marker commits belonging to the current workspace that are not part of
+  the active pipeline chain, inside the same jj operation. Commands validate
+  that a pipeline chain belongs to the current workspace and reject chains
+  owned by another workspace.
+- `pop` and `clean` now use jj `abandon` semantics instead of hiding commits
+  from the head set: descendants are three-way rebased onto the abandoned
+  commits' parents. `pop` therefore preserves working-copy edits on `@`
+  (conflicting merges fail without recording an operation), and `clean` can
+  remove temporary chains even when they are reachable only through an
+  unmarked head, while still protecting every workspace's active chain and
+  working-copy commits.
+- `eval --replace`/`vendor-rebase` record the old pipeline commits as
+  predecessors of their regenerated replacements, so `jj evolog` shows the
+  evolution.
 - `--series` is now a global option (`jjpatch --series <path> <command>`); it
   still works after `apply`/`pop`/`status`/`eval` for compatibility. Only
   `pop` creates the series file; `apply`, `status`, and `eval` when actively

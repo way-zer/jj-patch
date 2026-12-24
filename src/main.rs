@@ -717,48 +717,50 @@ impl<'a> Session<'a> {
         Ok(rebased)
     }
 
-    /// Rewrites the staged working-copy commit onto `new_parent` with the
-    /// parent's tree (preserving its change id and description), used by pop.
-    async fn reset_working_onto(&mut self, new_parent: &Commit) -> Result<()> {
-        let working = self.working.clone();
-        let reset = self
-            .tx
-            .repo_mut()
-            .rewrite_commit(&working)
-            .await
-            .set_parents(vec![new_parent.id().clone()])
-            .set_tree(new_parent.tree())
-            .write()
-            .await
-            .map_err(|e| format!("reset working-copy commit: {e}"))?;
+    /// Abandons commits in the staged transaction and rebases their descendants
+    /// onto the commits' parents, like `jj abandon`.
+    async fn abandon_commits(&mut self, commit_ids: &[CommitId]) -> Result<()> {
+        if commit_ids.is_empty() {
+            return Ok(());
+        }
+        let store = self.tx.repo().store().clone();
+        let mut seen: Vec<CommitId> = Vec::with_capacity(commit_ids.len());
+        for id in commit_ids {
+            if seen.contains(id) {
+                continue;
+            }
+            seen.push(id.clone());
+            let commit = store
+                .get_commit_async(id)
+                .await
+                .map_err(|e| format!("read commit to abandon: {e}"))?;
+            self.tx.repo_mut().record_abandoned_commit(&commit);
+        }
         self.tx
             .repo_mut()
             .rebase_descendants()
             .await
             .map_err(|e| format!("rebase descendants: {e}"))?;
-        self.set_working(reset).await?;
-        Ok(())
-    }
-
-    /// Creates a fresh working-copy commit on `parent` (legacy pop path).
-    async fn new_working_commit_on(&mut self, parent: &Commit) -> Result<()> {
-        let new_commit = self
+        // The working-copy commit may have been rewritten (or recreated when it
+        // was itself abandoned), so reload it from the view and check it out.
+        let wc_id = self
             .tx
-            .repo_mut()
-            .new_commit(vec![parent.id().clone()], parent.tree())
-            .write()
+            .repo()
+            .view()
+            .get_wc_commit_id(&self.name)
+            .cloned()
+            .ok_or_else(|| "workspace has no working-copy commit after abandon".to_string())?;
+        let new_working = store
+            .get_commit_async(&wc_id)
             .await
-            .map_err(|e| format!("create commit: {e}"))?;
-        self.set_working(new_commit).await?;
+            .map_err(|e| format!("read working-copy commit after abandon: {e}"))?;
+        self.locked
+            .locked_wc()
+            .check_out(&new_working)
+            .await
+            .map_err(|e| format!("check out working copy after abandon: {e}"))?;
+        self.working = new_working;
         Ok(())
-    }
-
-    /// Hides commits from the visible head set (same as `jj abandon` without
-    /// rewriting descendants).
-    fn hide_commits(&mut self, commit_ids: &[CommitId]) {
-        for id in commit_ids {
-            self.tx.repo_mut().remove_head(id);
-        }
     }
 
     fn has_changes(&self) -> bool {
@@ -855,6 +857,7 @@ impl<'a> Session<'a> {
 
 async fn cmd_vendor_rebase(app: &mut App, dir: &str, rev_opt: Option<&str>) -> Result<()> {
     let name = app.workspace_name();
+    let workspace = name.as_str().to_string();
     let store = app.repo.store().clone();
     let wc_id = app
         .repo
@@ -866,6 +869,7 @@ async fn cmd_vendor_rebase(app: &mut App, dir: &str, rev_opt: Option<&str>) -> R
         .get_commit_async(&wc_id)
         .await
         .map_err(|e| format!("read working-copy commit: {e}"))?;
+    check_workspace_owner(wc.description(), &workspace)?;
     if is_marker(wc.description()) {
         return Err(
             "working copy @ is a legacy pipeline commit; run `jjpatch pop` first".to_string(),
@@ -887,6 +891,7 @@ async fn cmd_vendor_rebase(app: &mut App, dir: &str, rev_opt: Option<&str>) -> R
         if !is_marker(&desc) {
             break;
         }
+        check_workspace_owner(&desc, &workspace)?;
         let line = first_line(&strip_marker(&desc)).trim().to_string();
         let entry = parse_directive(&line)?;
         if let EntryKind::Vendor { dir: d, repo, rev } = entry.kind {
@@ -939,10 +944,21 @@ async fn eval_entry(app: &mut App, entry: &Entry, series_opt: Option<&str>) -> R
         .unwrap_or_else(|| root.clone());
     let name = app.workspace_name();
     let repo = app.repo.clone();
-    let mut session = Session::start(&mut app.workspace, root.clone(), repo, name).await?;
+    let user_email = app.user_email.clone();
+    let mut session =
+        Session::start(&mut app.workspace, root.clone(), repo, name.clone()).await?;
 
     let result: Result<(String, String)> = async {
+        let cleaned = cleanup_stray_chains(&mut session, &root, &user_email, &name).await?;
+        if !cleaned.is_empty() {
+            println!(
+                "abandoned {} stray jjpatch temporary commit(s) for workspace {:?}",
+                cleaned.len(),
+                name.as_str()
+            );
+        }
         let working = session.working.clone();
+        check_workspace_owner(working.description(), session.workspace())?;
         if is_marker(working.description()) {
             return Err(
                 "working copy @ is a legacy pipeline commit; run `jjpatch pop` first".to_string(),
@@ -971,6 +987,7 @@ async fn eval_entry(app: &mut App, entry: &Entry, series_opt: Option<&str>) -> R
             .get_commit_async(&base_id)
             .await
             .map_err(|e| format!("read base commit: {e}"))?;
+        check_workspace_owner(base.description(), session.workspace())?;
         let temp = session.checkout_new_commit_on(&base).await?;
         let (force, body, line) =
             apply_entry(&root, &series_dir, entry, Some(&preloaded_patches)).await?;
@@ -1014,12 +1031,19 @@ async fn stage_commit(
             return Ok(old.clone());
         }
     }
-    session
+    let mut builder = session
         .tx
         .repo_mut()
         .new_commit(vec![parent.id().clone()], tree)
         .set_change_id(change_id)
-        .set_description(description)
+        .set_description(description);
+    if let Some(old) = old {
+        // Record the evolution edge without registering a rewrite mapping, so
+        // jj's evolog shows the regenerated commit as the successor of the old
+        // one while we control descendant rewriting explicitly.
+        builder = builder.set_predecessors(vec![old.id().clone()]);
+    }
+    builder
         .write()
         .await
         .map_err(|e| format!("create commit: {e}"))
@@ -1125,7 +1149,16 @@ async fn eval_replace(
         Session::start(&mut app.workspace, root.clone(), repo, name.clone()).await?;
 
     let result: Result<(String, bool, bool)> = async {
+        let cleaned = cleanup_stray_chains(&mut session, &root, &user_email, &name).await?;
+        if !cleaned.is_empty() {
+            println!(
+                "abandoned {} stray jjpatch temporary commit(s) for workspace {:?}",
+                cleaned.len(),
+                name.as_str()
+            );
+        }
         let working = session.working.clone();
+        check_workspace_owner(working.description(), session.workspace())?;
         if is_marker(working.description()) {
             return Err(
                 "working copy @ is a legacy pipeline commit; run `jjpatch pop` first".to_string(),
@@ -1149,6 +1182,7 @@ async fn eval_replace(
             if !is_marker(&desc) {
                 break;
             }
+            check_workspace_owner(&desc, session.workspace())?;
             if commit.parent_ids().len() != 1 {
                 return Err(format!(
                     "pipeline commit {} must have exactly one parent",
@@ -1461,19 +1495,19 @@ async fn eval_replace(
         .await?;
         session.set_working(new_at.clone()).await?;
 
-        // Hide the replaced commits (unless they were reused unchanged).
+        // Abandon the replaced commits (unless they were reused unchanged).
         let mut keep_ids: Vec<CommitId> = new_chain.iter().map(|c| c.id().clone()).collect();
         keep_ids.push(new_at.id().clone());
-        let mut hide_ids: Vec<CommitId> = chain_rev[target_idx..]
+        let mut old_ids: Vec<CommitId> = chain_rev[target_idx..]
             .iter()
             .map(|(commit, _)| commit.id().clone())
             .collect();
-        hide_ids.push(working.id().clone());
-        let hide_ids: Vec<CommitId> = hide_ids
+        old_ids.push(working.id().clone());
+        let old_ids: Vec<CommitId> = old_ids
             .into_iter()
             .filter(|id| !keep_ids.contains(id))
             .collect();
-        session.hide_commits(&hide_ids);
+        session.abandon_commits(&old_ids).await?;
 
         let changed = session.has_changes();
         let message = if let Some(change) = conflict_change {
@@ -1519,6 +1553,153 @@ async fn eval_replace(
     }
 }
 
+fn check_workspace_owner(desc: &str, current_workspace: &str) -> Result<()> {
+    if let Some(owner) = marker_workspace(desc) {
+        if owner != current_workspace {
+            return Err(format!(
+                "pipeline commit belongs to workspace {owner:?}, current workspace is {current_workspace:?}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Marker commits in the active pipeline chain directly below the current
+/// working-copy commit.
+async fn active_chain_ids(session: &Session<'_>) -> Result<Vec<CommitId>> {
+    let store = session.tx.repo().store().clone();
+    let mut cur = session.working.clone();
+    if !is_marker(cur.description()) {
+        if cur.parent_ids().len() != 1 {
+            return Ok(Vec::new());
+        }
+        cur = store
+            .get_commit_async(&cur.parent_ids()[0])
+            .await
+            .map_err(|e| format!("read parent commit: {e}"))?;
+    }
+    let mut ids = Vec::new();
+    while is_marker(cur.description()) {
+        ids.push(cur.id().clone());
+        if cur.parent_ids().len() != 1 {
+            break;
+        }
+        cur = store
+            .get_commit_async(&cur.parent_ids()[0])
+            .await
+            .map_err(|e| format!("read pipeline commit: {e}"))?;
+    }
+    Ok(ids)
+}
+
+/// Marker commits in the active chains of every workspace.
+async fn active_chain_ids_all_workspaces(session: &Session<'_>) -> Result<Vec<CommitId>> {
+    let store = session.tx.repo().store().clone();
+    let wc_ids: Vec<CommitId> = session
+        .tx
+        .repo()
+        .view()
+        .wc_commit_ids()
+        .values()
+        .cloned()
+        .collect();
+    let mut ids = Vec::new();
+    for wc_id in wc_ids {
+        let mut cur = store
+            .get_commit_async(&wc_id)
+            .await
+            .map_err(|e| format!("read working-copy commit: {e}"))?;
+        if !is_marker(cur.description()) {
+            if cur.parent_ids().len() != 1 {
+                continue;
+            }
+            cur = store
+                .get_commit_async(&cur.parent_ids()[0])
+                .await
+                .map_err(|e| format!("read parent commit: {e}"))?;
+        }
+        while is_marker(cur.description()) {
+            let id = cur.id().clone();
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+            if cur.parent_ids().len() != 1 {
+                break;
+            }
+            cur = store
+                .get_commit_async(&cur.parent_ids()[0])
+                .await
+                .map_err(|e| format!("read pipeline commit: {e}"))?;
+        }
+    }
+    Ok(ids)
+}
+
+/// Abandons visible marker commits of the current workspace that are not part
+/// of the active chain. This is a no-op when the workspace has a single chain.
+async fn cleanup_stray_chains(
+    session: &mut Session<'_>,
+    root: &Path,
+    user_email: &str,
+    ws_name: &WorkspaceNameBuf,
+) -> Result<Vec<CommitId>> {
+    let current = ws_name.as_str().to_string();
+    let expr = format!(
+        r#"description(substring:"Jjpatch-Workspace: {}")"#,
+        escape_revset_string(&current)
+    );
+    let ids = evaluate_revset(
+        &*session.tx.repo(),
+        root,
+        user_email,
+        ws_name,
+        &expr,
+        None,
+    )
+    .await?;
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let store = session.tx.repo().store().clone();
+    let own_chain = active_chain_ids(session).await?;
+    // Never touch the active chain of any workspace.
+    let protected = active_chain_ids_all_workspaces(session).await?;
+    let mut to_abandon = Vec::new();
+    for id in ids {
+        let commit = store
+            .get_commit_async(&id)
+            .await
+            .map_err(|e| format!("read pipeline commit: {e}"))?;
+        let desc = commit.description().to_string();
+        if marker_workspace(&desc).as_deref() != Some(current.as_str()) {
+            continue;
+        }
+        if own_chain.contains(&id) {
+            continue;
+        }
+        if protected.contains(&id) {
+            return Err(format!(
+                "workspace {current:?} has pipeline commits that are part of another workspace's active chain; resolve that shared chain before continuing"
+            ));
+        }
+        if session.tx.repo().view().is_wc_commit_id(&id) {
+            continue;
+        }
+        to_abandon.push(id);
+    }
+    if to_abandon.is_empty() {
+        return Ok(Vec::new());
+    }
+    session.abandon_commits(&to_abandon).await?;
+    if session.working.tree().has_conflict() {
+        return Err(
+            "abandoning stray pipeline commits left the working copy conflicted; resolve or restore it before retrying"
+                .to_string(),
+        );
+    }
+    Ok(to_abandon)
+}
+
 async fn cmd_apply(
     app: &mut App,
     series_opt: Option<&str>,
@@ -1539,7 +1720,16 @@ async fn cmd_apply(
         Session::start(&mut app.workspace, root.clone(), repo, name.clone()).await?;
 
     let result: Result<()> = async {
+        let cleaned = cleanup_stray_chains(&mut session, &root, &user_email, &name).await?;
+        if !cleaned.is_empty() {
+            println!(
+                "abandoned {} stray jjpatch temporary commit(s) for workspace {:?}",
+                cleaned.len(),
+                name.as_str()
+            );
+        }
         let working = session.working.clone();
+        check_workspace_owner(working.description(), session.workspace())?;
         if is_marker(working.description()) {
             return Err(
                 "working copy @ is already a pipeline commit; run `jjpatch pop` first"
@@ -1555,6 +1745,7 @@ async fn cmd_apply(
                 .await
                 .map_err(|e| format!("read parent commit: {e}"))?;
             if is_marker(parent.description()) {
+                check_workspace_owner(parent.description(), session.workspace())?;
                 return Err(
                     "pipeline already ends at @-; run `jjpatch pop` first or pass --base"
                         .to_string(),
@@ -1578,6 +1769,7 @@ async fn cmd_apply(
             .get_commit_async(&base_id)
             .await
             .map_err(|e| format!("read base commit: {e}"))?;
+        check_workspace_owner(base.description(), session.workspace())?;
         let tip = apply_entries(&mut session, &root, &series_path, &entries, &base).await?;
         let rebased = session.rebase_working_onto(&tip).await?;
         println!(
@@ -1746,41 +1938,38 @@ async fn cmd_pop(app: &mut App, series_opt: Option<&str>) -> Result<()> {
     let series_path = series_path_for_pop(&app.root, series_opt)?;
     let root = app.root.clone();
     let name = app.workspace_name();
+    let workspace = name.as_str().to_string();
     let repo = app.repo.clone();
     let mut session = Session::start(&mut app.workspace, root.clone(), repo, name).await?;
 
     let result: Result<(usize, CommitId)> = async {
+        let store = session.tx.repo().store().clone();
         let at = session.working.clone();
+        check_workspace_owner(at.description(), &workspace)?;
         let chain_start;
-        let working_tip;
         if is_marker(at.description()) {
             // Legacy state: the working-copy commit itself is a pipeline commit.
             chain_start = at.clone();
-            working_tip = None;
         } else if at.parent_ids().len() == 1 {
             // Normal state: @ is just the working-copy commit; the pipeline chain
             // ends at @-.
-            let parent = session
-                .tx
-                .repo()
-                .store()
+            let parent = store
                 .get_commit_async(&at.parent_ids()[0])
                 .await
                 .map_err(|e| format!("read parent commit: {e}"))?;
+            check_workspace_owner(parent.description(), &workspace)?;
             if !is_marker(parent.description()) {
                 return Err(
                     "working copy @ has no pipeline commit at @-; nothing to pop".to_string(),
                 );
             }
             chain_start = parent;
-            working_tip = Some(at.clone());
         } else {
             return Err(
                 "working copy @ has no pipeline commit at @-; nothing to pop".to_string(),
             );
         }
 
-        let store = session.tx.repo().store().clone();
         let mut chain_tip_to_base: Vec<(Commit, String)> = Vec::new();
         let mut cur = chain_start;
         let base_commit;
@@ -1789,6 +1978,7 @@ async fn cmd_pop(app: &mut App, series_opt: Option<&str>) -> Result<()> {
             if !is_marker(&cur_desc) {
                 return Err("internal error: chain walk lost marker".to_string());
             }
+            check_workspace_owner(&cur_desc, &workspace)?;
             if cur.parent_ids().len() != 1 {
                 return Err(format!(
                     "pipeline commit {} must have exactly one parent",
@@ -1852,23 +2042,17 @@ async fn cmd_pop(app: &mut App, series_opt: Option<&str>) -> Result<()> {
             updated_series.push('\n');
         }
 
-        // Move working copy back onto the base tree (removing vendored/exec files
-        // and applied patch changes), preserving the existing @ commit when it is
-        // the normal working commit above the pipeline.
+        // Abandon the pipeline; jj rebases @ (and any other descendants) onto
+        // the base commit while preserving their own changes.
         let base_id = base_commit.id().clone();
-        if working_tip.is_some() {
-            session.reset_working_onto(&base_commit).await?;
-        } else {
-            session.new_working_commit_on(&base_commit).await?;
+        let chain_ids: Vec<CommitId> = chain.iter().map(|(c, _)| c.id().clone()).collect();
+        session.abandon_commits(&chain_ids).await?;
+        if session.working.tree().has_conflict() {
+            return Err(
+                "popping the pipeline left the working copy conflicted; resolve or restore the working-copy changes first"
+                    .to_string(),
+            );
         }
-
-        let mut commit_ids: Vec<CommitId> = chain.iter().map(|(c, _)| c.id().clone()).collect();
-        if let Some(tip) = &working_tip {
-            if !commit_ids.contains(tip.id()) {
-                commit_ids.push(tip.id().clone());
-            }
-        }
-        session.hide_commits(&commit_ids);
 
         for (path, bytes) in patch_writes {
             if let Some(parent) = path.parent() {
@@ -1916,11 +2100,13 @@ async fn cmd_status(app: &mut App, series_opt: Option<&str>) -> Result<()> {
     let entries = parse_series(&text)?;
     let root = app.root.clone();
     let name = app.workspace_name();
+    let workspace = name.as_str().to_string();
     let repo = app.repo.clone();
     let session = Session::start(&mut app.workspace, root.clone(), repo, name).await?;
 
     let result: Result<()> = async {
         let at = session.working.clone();
+        check_workspace_owner(at.description(), &workspace)?;
         let desc = first_line(at.description()).to_string();
         let repo = session.tx.repo();
         let empty = at
@@ -1945,6 +2131,7 @@ async fn cmd_status(app: &mut App, series_opt: Option<&str>) -> Result<()> {
                 .get_commit_async(&at.parent_ids()[0])
                 .await
                 .map_err(|e| format!("read parent commit: {e}"))?;
+            check_workspace_owner(parent.description(), &workspace)?;
             if is_marker(parent.description()) {
                 println!("state: applied (pipeline ends at @-; working copy is @)");
             } else {
@@ -2008,7 +2195,8 @@ async fn cmd_clean(
         .await?;
         let store = session.tx.repo().store().clone();
         let wanted = target.as_deref().unwrap_or(&current_workspace);
-        let mut heads_to_hide = Vec::new();
+        let protected = active_chain_ids_all_workspaces(&session).await?;
+        let mut to_abandon = Vec::new();
         let mut matched = 0usize;
         for id in ids {
             let commit = store
@@ -2027,25 +2215,32 @@ async fn cmd_clean(
                 continue;
             }
             matched += 1;
-            let repo = session.tx.repo();
-            if repo.view().is_wc_commit_id(&id) {
-                // Never hide a workspace's working-copy commit.
+            if protected.contains(&id) {
+                // Never abandon a marker commit that is part of a workspace's
+                // active pipeline chain (an ancestor of its working copy).
                 continue;
             }
-            if repo.view().heads().contains(&id) {
-                heads_to_hide.push(id);
+            if session.tx.repo().view().is_wc_commit_id(&id) {
+                continue;
+            }
+            to_abandon.push(id);
+        }
+        let abandoned = to_abandon.len();
+        if abandoned > 0 {
+            session.abandon_commits(&to_abandon).await?;
+            if session.working.tree().has_conflict() {
+                return Err(
+                    "abandoning temporary commits left the working copy conflicted; resolve or restore it first"
+                        .to_string(),
+                );
             }
         }
-        let hidden = heads_to_hide.len();
-        for id in &heads_to_hide {
-            session.tx.repo_mut().remove_head(id);
-        }
-        Ok((matched, hidden))
+        Ok((matched, abandoned))
     }
     .await;
 
     match result {
-        Ok((matched, hidden)) => {
+        Ok((matched, abandoned)) => {
             let label = if all_workspaces {
                 "all workspaces".to_string()
             } else {
@@ -2054,18 +2249,18 @@ async fn cmd_clean(
                     target.as_deref().unwrap_or(&current_workspace)
                 )
             };
-            if hidden == 0 {
+            if abandoned == 0 {
                 session.release().await?;
                 println!(
-                    "no visible jjpatch temporary chains to clean for {label} ({matched} marked commits are still in use)"
+                    "no stray jjpatch temporary commits to clean for {label} ({matched} marked commits matched, all in active chains or working copies)"
                 );
             } else {
                 session
                     .finish(&format!("jjpatch: clean {label}"))
                     .await?;
                 println!(
-                    "hid {} temporary chain head(s) for {label} ({matched} marked commits matched)",
-                    hidden
+                    "abandoned {} temporary commit(s) for {label} ({matched} marked commits matched)",
+                    abandoned
                 );
             }
             Ok(())
@@ -2556,5 +2751,13 @@ mod tests {
         assert_eq!(marker_workspace(&description).as_deref(), Some("default"));
         assert_eq!(strip_marker(&description), "[EXEC] false");
         assert_eq!(first_line(&strip_marker(&description)), "[EXEC] false");
+    }
+
+    #[test]
+    fn workspace_owner_check_rejects_other_workspace() {
+        let description = with_marker("[PATCH] x.patch", "other");
+        assert!(check_workspace_owner(&description, "default").is_err());
+        assert!(check_workspace_owner(&description, "other").is_ok());
+        assert!(check_workspace_owner("[PATCH] x.patch", "default").is_ok());
     }
 }

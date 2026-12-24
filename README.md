@@ -107,9 +107,12 @@ still records the new state as one jj operation and exits non-zero. After
 fixing the problem, re-run `jjpatch eval --replace <rev> ''` (or supply a new
 directive) to regenerate the step and continue with its descendants.
 
-An explicitly replaced `[PATCH]` is applied strictly from the current patch
-file, exactly like `apply` (so `--series` is required). Failures of a directly
-replaced PATCH or VENDOR roll back without recording an operation.
+Old pipeline commits replaced by the new ones are abandoned, and each new
+commit records the old commit as its predecessor, so `jj evolog` shows the
+evolution. An explicitly replaced `[PATCH]` is applied strictly from the
+current patch file, exactly like `apply` (so `--series` is required). Failures
+of a directly replaced PATCH or VENDOR roll back without recording an
+operation.
 
 #### vendor-rebase
 
@@ -136,6 +139,18 @@ the jj workspace that created it. The directive line stays the first line, and
 `pop` strips the marker when it writes the quahog preamble back to a patch
 file. `pop` and `status` recognize both marked commits and older
 description-only (first-line `[VENDOR]`/`[EXEC]`/`[PATCH]`) pipeline commits.
+
+A workspace is expected to own at most one pipeline chain. Every pipeline
+commit carrying a `Jjpatch-Workspace` trailer must belong to the current
+workspace; commands that operate on a chain owned by another workspace fail.
+`apply` and `eval` (both new steps and `--replace`) abandon stray marker
+commits of the current workspace that are not part of the active chain before
+doing their work, in the same jj operation. `pop` and `clean` also use jj
+`abandon` semantics (descendants are three-way rebased onto the abandoned
+commits' parents), so the whole command can be undone with `jj undo`.
+Legacy description-only markers cannot be attributed to a workspace and are
+not auto-cleaned (use `clean --all`); if a current-workspace marker belongs to
+another workspace's active chain, auto-clean refuses instead of rewriting it.
 
 Each `apply`, `pop`, `eval`, `vendor`, and `exec` command stages its
 working-copy snapshot, pipeline commits, and final view update in a single jj
@@ -204,26 +219,23 @@ progress.
 1. Walks the marker chain ending at `@-` back to the base commit, exporting
    each temporary `[PATCH]` commit's diff (the working copy `@` is kept as the
    working commit and its edits are not mixed into patch exports). A legacy
-   chain ending directly at a marker commit `@` is also accepted.
-3. Generates each `[PATCH]` commit's diff in standard git unified-diff format
+   chain ending directly at a marker commit `@` is also accepted. The chain
+   must belong to the current workspace.
+2. Generates each `[PATCH]` commit's diff in standard git unified-diff format
    from the jj store using `jj-lib`'s unified diff presentation and writes it
    back to its normalized patch file path; writes the marker descriptions
    verbatim into the `series` file, creating or overwriting
    `<repo>/patches/series` (or `--series <path>`).
-4. Resets the existing working-copy commit `@` onto the base tree (same change
-   id and description, preserving the working commit) and snapshots the popped
-   result into it.
-5. Hides the temporary chain commits from the visible head set through
-   `jj-lib` (no `jj abandon`, no descendant rewriting, no data deletion). In
-   the normal case they disappear from `jj log` but remain in the repo store
-   and are still reachable by commit id/op log. If another workspace/commit
-   descends from the chain, those commits stay visible as ancestors and are
-   left untouched (no stale workspace).
-6. Leaves the updated patch files and series file as working-copy changes in
+3. Abandons the temporary chain commits (`jj abandon` semantics), so `@` and
+   any other descendants are three-way rebased onto the base commit. `@` keeps
+   its change id and description, and its own working-copy edits are preserved
+   by the merge instead of being discarded. If the merge leaves `@`
+   conflicted, pop fails without recording an operation.
+4. Leaves the updated patch files and series file as working-copy changes in
    `@`; the user commits them to keep the repository's history.
 
-The whole pop (including hiding the chain and snapshotting the written patch
-files) is committed as one jj operation.
+The whole pop (including abandoning the chain, rebasing `@`, and snapshotting
+the written patch files) is committed as one jj operation.
 
 ### status
 
@@ -233,15 +245,17 @@ operation only if there were uncommitted changes.
 
 ### clean
 
-Hides orphaned jjpatch temporary chains. With no options it targets temporary
-commits marked with the current workspace name; `--workspace <name>` targets
+Abandons stray jjpatch temporary commits. With no options it targets marker
+commits bound to the current workspace name; `--workspace <name>` targets
 another workspace's markers, and `--all` targets every marked commit, including
 older description-only (unbound) pipeline commits.
 
-Only commits that are visible DAG heads are hidden; marked commits that are
-still ancestors of a visible commit (the active pipeline ending at `@-`) or
-that are a workspace's working-copy commit are never touched. The cleanup is
-recorded as one jj operation.
+Marker commits that are part of any workspace's active chain (an ancestor of
+its working-copy commit) or that are a workspace's working-copy commit are
+never abandoned. Because cleanup uses `jj abandon` semantics, unmarked
+descendants of abandoned chains are three-way rebased onto their parents;
+conflicts are reported by jj. The cleanup is recorded as one jj operation and
+can be undone with `jj undo`.
 
 ## Building
 
@@ -253,6 +267,7 @@ cargo build --release --locked
 
 `tests/smoke.sh` exercises apply/pop/re-apply, eval and eval --replace,
 vendor-rebase, vendor caching, patch conflicts, rollback, single-operation
-records, workspace markers, `clean`, and EXEC-failure conflicts.
+records, workspace markers, `clean`, workspace ownership, auto-clean on apply,
+pop preserving working-copy edits, and EXEC-failure conflicts.
 It uses `jj` and `git` only to set up test repositories and inspect the
 result, not to run `jjpatch`.

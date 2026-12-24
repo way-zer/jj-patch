@@ -308,6 +308,8 @@ check "$(cat x.txt)" "two" "eval --replace regenerates target EXEC"
 check "$(cat y.txt)" "two" "eval --replace re-runs descendant EXEC"
 check "$(jj log --no-graph -r @-- -T 'change_id')" "$E1" "eval --replace keeps target change id"
 check "$(jj log --no-graph -r @- -T 'change_id')" "$E2" "eval --replace keeps descendant change id"
+jj evolog -r @-- --no-graph -T 'commit.description().first_line() ++ "\n"' > "$WORK/evolog.txt"
+grep -q 'printf "one' "$WORK/evolog.txt" || fail "eval --replace did not record predecessor evolution"
 
 # No-argument eval = --replace @- with the existing directive.
 "$JJPATCH" eval >/dev/null
@@ -444,5 +446,64 @@ printf -- '--- a/src.txt\n+++ b/src.txt\n@@ -1 +1 @@\n-old\n+newer\n' > patches/
 check "$(cat src.txt)" "newer" "explicit PATCH replace re-applies patch"
 check "$(jj log --no-graph -r @- -T 'change_id')" "$AP_PATCH_CHANGE" "explicit PATCH replace keeps change id"
 check "$(jj log --no-graph -r @- -T 'if(conflict,"conflict","clean")')" "clean" "explicit PATCH replace is clean"
+
+# ---------------------------------------------------------------------------
+# K. abandon semantics: auto-clean, unmarked-head cleanup, ownership, pop edits
+# ---------------------------------------------------------------------------
+new_repo "$WORK/autoclean_root"
+printf 'old\n' > f.txt
+mkdir patches
+printf -- '--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-old\n+new\n' > patches/0001.patch
+printf '[PATCH] 0001.patch\n' > patches/series
+jj commit --quiet -m base
+AC_BASE=$(jj log --no-graph -r @- -T 'commit_id')
+"$JJPATCH" apply >/dev/null
+jj new "$AC_BASE" >/dev/null 2>&1
+check "$(jj log --no-graph -r 'description(substring:"Jjpatch-Workspace: default")' -T 'change_id ++ "\n"' | wc -l | tr -d ' ')" "1" "stray chain present before apply"
+BEFORE=$(ops)
+"$JJPATCH" apply >/dev/null
+check "$(ops)" "$((BEFORE + 1))" "apply with auto-clean records one operation"
+check "$(jj log --no-graph -r 'description(substring:"Jjpatch-Workspace: default")' -T 'change_id ++ "\n"' | wc -l | tr -d ' ')" "1" "apply auto-cleans stray chains"
+check "$(cat f.txt)" "new" "apply after auto-clean"
+
+new_repo "$WORK/abandon_clean_root"
+printf 'old\n' > f.txt
+mkdir patches
+printf -- '--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-old\n+new\n' > patches/0001.patch
+printf '[PATCH] 0001.patch\n' > patches/series
+jj commit --quiet -m base
+CL_BASE=$(jj log --no-graph -r @- -T 'commit_id')
+"$JJPATCH" apply >/dev/null
+jj new "$CL_BASE" >/dev/null 2>&1
+check "$(jj log --no-graph -r 'description(substring:"Jjpatch-Workspace: default")' -T 'change_id ++ "\n"' | wc -l | tr -d ' ')" "1" "stray chain under unmarked head"
+BEFORE=$(ops)
+"$JJPATCH" clean >/dev/null
+check "$(ops)" "$((BEFORE + 1))" "clean records one operation"
+check "$(jj log --no-graph -r 'description(substring:"Jjpatch-Workspace: default")' -T 'change_id ++ "\n"' | wc -l | tr -d ' ')" "0" "clean abandons chain under unmarked head"
+
+new_repo "$WORK/owner_root"
+printf 'old\n' > f.txt
+mkdir patches
+printf -- '--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-old\n+new\n' > patches/0001.patch
+printf '[PATCH] 0001.patch\n' > patches/series
+jj commit --quiet -m base
+"$JJPATCH" apply >/dev/null
+OTHER_DESC=$(printf '[PATCH] 0001.patch\n\nJjpatch-Workspace: other')
+jj describe -r @- -m "$OTHER_DESC" >/dev/null 2>&1
+if "$JJPATCH" pop >/dev/null 2>&1; then fail "pop should refuse another workspace's chain"; fi
+if "$JJPATCH" status >/dev/null 2>&1; then fail "status should refuse another workspace's chain"; fi
+
+new_repo "$WORK/pop_edits_root"
+printf 'old\n' > f.txt
+printf 'keep\n' > README.md
+mkdir patches
+printf -- '--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-old\n+new\n' > patches/0001.patch
+printf '[PATCH] 0001.patch\n' > patches/series
+jj commit --quiet -m base
+"$JJPATCH" apply >/dev/null
+printf 'edited\n' > README.md
+"$JJPATCH" pop >/dev/null
+check "$(cat README.md)" "edited" "pop preserves working-copy edits"
+check "$(cat f.txt)" "old" "pop reverts the applied patch"
 
 echo "smoke tests passed"
