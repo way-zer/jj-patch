@@ -291,4 +291,158 @@ BEFORE=$(ops)
 check "$(ops)" "$((BEFORE + 1))" "clean records exactly one operation"
 check "$(jj log --no-graph -r 'description(substring:"Jjpatch-Workspace: default")' -T 'change_id ++ "\n"' | wc -l | tr -d ' ')" "0" "clean hides orphaned workspace markers"
 
+# ---------------------------------------------------------------------------
+# H. eval --replace: regenerate a step, re-run EXEC, ignore recursive PATCH
+# ---------------------------------------------------------------------------
+new_repo "$WORK/replace_root"
+printf 'root\n' > README.md
+jj commit --quiet -m base
+"$JJPATCH" eval '[EXEC] printf "one\n" > x.txt' >/dev/null
+"$JJPATCH" eval '[EXEC] cp x.txt y.txt' >/dev/null
+E1=$(jj log --no-graph -r @-- -T 'change_id')
+E2=$(jj log --no-graph -r @- -T 'change_id')
+BEFORE=$(ops)
+"$JJPATCH" eval --replace @-- '[EXEC] printf "two\n" > x.txt' >/dev/null
+check "$(ops)" "$((BEFORE + 1))" "eval --replace records exactly one operation"
+check "$(cat x.txt)" "two" "eval --replace regenerates target EXEC"
+check "$(cat y.txt)" "two" "eval --replace re-runs descendant EXEC"
+check "$(jj log --no-graph -r @-- -T 'change_id')" "$E1" "eval --replace keeps target change id"
+check "$(jj log --no-graph -r @- -T 'change_id')" "$E2" "eval --replace keeps descendant change id"
+
+# No-argument eval = --replace @- with the existing directive.
+"$JJPATCH" eval >/dev/null
+check "$(cat y.txt)" "two" "eval with no args regenerates @-"
+
+# Failed descendant EXEC becomes a conflict, still recording one operation.
+BEFORE=$(ops)
+if "$JJPATCH" eval --replace @- '[EXEC] false' >/dev/null 2>"$WORK/exec_conflict.err"; then
+  fail "failing EXEC replace should exit non-zero"
+fi
+check "$(ops)" "$((BEFORE + 1))" "failed EXEC replace still records one operation"
+check "$(jj log --no-graph -r @- -T 'if(conflict,"conflict","clean")')" "conflict" "failed EXEC creates a jj conflict"
+jj log --no-graph -r @- -T 'description' | grep -q 'Jjpatch-Failed: exec' || fail "failed EXEC missing trailer"
+[ -e .jjpatch/exec-failed-2 ] || fail "failed EXEC missing sentinel in working copy"
+"$JJPATCH" eval --replace @- '[EXEC] printf "fixed\n" > y.txt' >/dev/null
+check "$(cat y.txt)" "fixed" "eval --replace after conflict fixes the step"
+check "$(jj log --no-graph -r @- -T 'if(conflict,"conflict","clean")')" "clean" "fixing clears the conflict"
+
+# Recursive PATCH is not re-applied strictly; it is 3-way rebased.
+new_repo "$WORK/replace_patch_root"
+mkdir patches
+cat > patches/0001.patch <<'EOF'
+--- a/src.txt
++++ b/src.txt
+@@ -1 +1 @@
+-one
++two
+EOF
+printf '[EXEC] printf "one\\n" > src.txt\n[PATCH] 0001.patch\n' > patches/series
+jj commit --quiet -m base
+"$JJPATCH" apply >/dev/null
+PATCH_CHANGE=$(jj log --no-graph -r @- -T 'change_id')
+"$JJPATCH" eval --replace @-- '[EXEC] printf "two\n" > src.txt' >/dev/null
+check "$(cat src.txt)" "two" "recursive PATCH three-way rebased"
+check "$(jj log --no-graph -r @- -T 'change_id')" "$PATCH_CHANGE" "recursive PATCH keeps change id"
+check "$(jj log --no-graph -r @- -T 'if(conflict,"conflict","clean")')" "clean" "recursive PATCH merge is clean"
+
+# Recursive VENDOR re-vendors; descendant EXEC re-runs.
+mkdir -p "$WORK/vup"
+git -C "$WORK/vup" init -q
+git -C "$WORK/vup" config user.name test
+git -C "$WORK/vup" config user.email test@example.com
+printf 'v1\n' > "$WORK/vup/a.txt"
+git -C "$WORK/vup" add .
+git -C "$WORK/vup" commit -qm v1
+V1=$(git -C "$WORK/vup" rev-parse HEAD)
+printf 'v2\n' > "$WORK/vup/a.txt"
+git -C "$WORK/vup" commit -qam v2
+V2=$(git -C "$WORK/vup" rev-parse HEAD)
+new_repo "$WORK/replace_vendor_root"
+mkdir patches
+printf '[VENDOR] third/foo %s@%s\n[EXEC] cp third/foo/a.txt copy.txt\n' "$WORK/vup" "$V1" > patches/series
+jj commit --quiet -m base
+"$JJPATCH" apply >/dev/null
+check "$(cat copy.txt)" "v1" "vendor replace setup"
+VENDOR_CHANGE=$(jj log --no-graph -r @-- -T 'change_id')
+"$JJPATCH" eval --replace @-- "[VENDOR] third/foo $WORK/vup@$V2" >/dev/null
+check "$(cat third/foo/a.txt)" "v2" "eval --replace re-vendors target"
+check "$(cat copy.txt)" "v2" "eval --replace re-runs EXEC after VENDOR"
+check "$(jj log --no-graph -r @-- -T 'change_id')" "$VENDOR_CHANGE" "vendor replace keeps change id"
+
+# ---------------------------------------------------------------------------
+# I. global --series; only pop creates the series file
+# ---------------------------------------------------------------------------
+new_repo "$WORK/series_root"
+printf 'old\n' > src.txt
+mkdir -p patches/sub
+printf -- '--- a/src.txt\n+++ b/src.txt\n@@ -1 +1 @@\n-old\n+new\n' > patches/sub/0001.patch
+printf '[PATCH] 0001.patch\n' > patches/sub/series
+jj commit --quiet -m base
+"$JJPATCH" --series patches/sub/series apply >/dev/null
+check "$(cat src.txt)" "new" "global --series apply"
+
+new_repo "$WORK/series_eval_root"
+printf 'old\n' > src.txt
+mkdir -p patches/sub
+printf -- '--- a/src.txt\n+++ b/src.txt\n@@ -1 +1 @@\n-old\n+new\n' > patches/sub/0001.patch
+printf '[PATCH] 0001.patch\n' > patches/sub/series
+jj commit --quiet -m base
+"$JJPATCH" --series patches/sub/series eval '[PATCH] 0001.patch' >/dev/null
+check "$(cat src.txt)" "new" "eval PATCH path relative to series dir"
+
+new_repo "$WORK/no_series_root"
+printf 'root\n' > README.md
+jj commit --quiet -m base
+if "$JJPATCH" apply >/dev/null 2>&1; then fail "apply should require series file"; fi
+if "$JJPATCH" status >/dev/null 2>&1; then fail "status should require series file"; fi
+if "$JJPATCH" eval '[PATCH] x.patch' >/dev/null 2>&1; then fail "eval PATCH should require series file"; fi
+[ ! -e patches/series ] || fail "eval must not create series file"
+"$JJPATCH" exec 'echo hi > hi.txt' >/dev/null
+[ ! -e patches/series ] || fail "exec must not create series file"
+"$JJPATCH" pop >/dev/null
+[ -f patches/series ] || fail "pop should create series file"
+
+# ---------------------------------------------------------------------------
+# J. vendor-rebase convenience command
+# ---------------------------------------------------------------------------
+new_repo "$WORK/vendor_rebase_root"
+mkdir patches
+printf '[VENDOR] third/foo %s@%s\n[EXEC] cp third/foo/a.txt copy.txt\n' "$WORK/vup" "$V1" > patches/series
+jj commit --quiet -m base
+"$JJPATCH" apply >/dev/null
+check "$(cat copy.txt)" "v1" "vendor-rebase setup"
+VR_CHANGE=$(jj log --no-graph -r @-- -T 'change_id')
+"$JJPATCH" vendor-rebase third/foo "$V2" >/dev/null
+check "$(cat third/foo/a.txt)" "v2" "vendor-rebase updates vendor tree"
+check "$(cat copy.txt)" "v2" "vendor-rebase re-runs descendant EXEC"
+check "$(jj log --no-graph -r @-- -T 'change_id')" "$VR_CHANGE" "vendor-rebase keeps vendor change id"
+if "$JJPATCH" vendor-rebase third/nope "$V2" >/dev/null 2>&1; then
+  fail "vendor-rebase should fail for unknown vendor dir"
+fi
+
+# Omitting the revision leaves the directive unpinned and resolves HEAD.
+new_repo "$WORK/vendor_rebase_head_root"
+mkdir patches
+printf '[VENDOR] third/foo %s@%s\n' "$WORK/vup" "$V1" > patches/series
+jj commit --quiet -m base
+"$JJPATCH" apply >/dev/null
+"$JJPATCH" vendor-rebase third/foo >/dev/null
+check "$(cat third/foo/a.txt)" "v2" "vendor-rebase without rev resolves HEAD"
+jj log --no-graph -r @- -T 'description.first_line()' | grep -q "@$V2$" || fail "vendor-rebase did not pin resolved HEAD"
+
+# Explicitly replaced PATCH uses strict apply from the current patch file.
+new_repo "$WORK/replace_active_patch_root"
+printf 'old\n' > src.txt
+mkdir patches
+printf -- '--- a/src.txt\n+++ b/src.txt\n@@ -1 +1 @@\n-old\n+new\n' > patches/0001.patch
+printf '[PATCH] 0001.patch\n' > patches/series
+jj commit --quiet -m base
+"$JJPATCH" apply >/dev/null
+AP_PATCH_CHANGE=$(jj log --no-graph -r @- -T 'change_id')
+printf -- '--- a/src.txt\n+++ b/src.txt\n@@ -1 +1 @@\n-old\n+newer\n' > patches/0001.patch
+"$JJPATCH" --series patches/series eval --replace @- '[PATCH] 0001.patch' >/dev/null
+check "$(cat src.txt)" "newer" "explicit PATCH replace re-applies patch"
+check "$(jj log --no-graph -r @- -T 'change_id')" "$AP_PATCH_CHANGE" "explicit PATCH replace keeps change id"
+check "$(jj log --no-graph -r @- -T 'if(conflict,"conflict","clean")')" "clean" "explicit PATCH replace is clean"
+
 echo "smoke tests passed"

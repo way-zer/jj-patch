@@ -41,22 +41,32 @@ It reads an ordered `series` file containing:
 ## Commands
 
 ```text
-jjpatch apply [--series <path>] [--base <rev>]
-jjpatch pop [--series <path>]
-jjpatch status [--series <path>]
+jjpatch [--series <path>] <command> [options]
+
+jjpatch [--series <path>] apply [--base <rev>]
+jjpatch [--series <path>] pop
+jjpatch [--series <path>] status
 jjpatch clean [--workspace <name>] [--all]
-jjpatch eval '<directive>'
+jjpatch [--series <path>] eval [--replace <rev>] ['<directive>']
 jjpatch vendor <dir> <repo[@<rev>]>
+jjpatch vendor-rebase <dir> [<rev>]
 jjpatch exec <shell command...>
 ```
+
+`--series` is a global option (accepted before the command, and for
+compatibility after `apply`/`pop`/`status`/`eval`). It defaults to
+`<repo>/patches/series`. Only `pop` creates the series file; commands that
+need it (`apply`, `status`, and `eval` when actively handling a `[PATCH]`)
+fail if it does not exist.
 
 `eval` parses and executes a single series directive and creates a jj commit
 whose description is that directive line, just like one step of `apply`. The
 existing working-copy commit `@` is preserved: a temporary working commit is
 used to build the directive commit on top of `@-`, then `@` (same change id,
 including its current changes) is rebased onto it. It accepts `[VENDOR] ...`,
-`[EXEC] ...`, and `[PATCH] ...`; for `[PATCH]` the path is resolved relative
-to the repository root. On failure the staged transaction is discarded and the
+`[EXEC] ...`, and `[PATCH] ...`. A `[PATCH]` path is resolved relative to the
+directory containing the `--series` file, like `apply` and `pop`, and the
+series file must exist. On failure the staged transaction is discarded and the
 working copy is restored without recording a jj operation. This supports
 workflows like:
 
@@ -67,10 +77,58 @@ jjpatch eval '[VENDOR] third/foo /path/to/repo@<rev>'
 # ... a [VENDOR] commit is created; then jj rebase/describe as usual
 ```
 
+#### eval --replace
+
+`eval --replace <rev>` keeps the target pipeline commit's change id but resets
+its tree to its parent and regenerates it from the directive; the directive is
+the one given on the command line, or the target's existing directive when
+omitted. `jjpatch eval` with no arguments is shorthand for
+`eval --replace @-` with the existing directive. The target must be a jjpatch
+pipeline commit in the current workspace's chain (not `@`).
+
+Descendants of the target are updated in the same jj operation:
+
+- `[VENDOR]` descendants are re-vendored at their pinned revision (whole-tree
+  replacement, not a 3-way merge of the old vendor diff).
+- `[EXEC]` descendants are re-executed on the new tree. On success the new
+  output replaces the old one. On failure the commit becomes a jj conflict
+  whose tree merges the old result (3-way rebased onto the new parent) with
+  the failed partial output plus a `.jjpatch/exec-failed-<step>` file carrying
+  stderr; the two sides differ so the commit is conflicted, and its
+  description gets a `Jjpatch-Failed: exec <status>` trailer.
+- `[PATCH]` descendants are not re-applied from patch files; they are rebased
+  with jj's three-way tree merge, preserving their change ids.
+- `@` and other non-pipeline descendants are rebased with jj's three-way tree
+  merge.
+
+After a conflict appears, the remaining chain commits are only three-way
+rebased; further `[EXEC]`/`[VENDOR]` directives are not re-run. An EXEC failure
+still records the new state as one jj operation and exits non-zero. After
+fixing the problem, re-run `jjpatch eval --replace <rev> ''` (or supply a new
+directive) to regenerate the step and continue with its descendants.
+
+An explicitly replaced `[PATCH]` is applied strictly from the current patch
+file, exactly like `apply` (so `--series` is required). Failures of a directly
+replaced PATCH or VENDOR roll back without recording an operation.
+
+#### vendor-rebase
+
+`jjpatch vendor-rebase <dir> [<rev>]` is a convenience wrapper around
+`eval --replace` for updating one vendor. It finds the unique `[VENDOR] <dir>`
+commit in the current workspace's pipeline chain, replaces its directive with
+`[VENDOR] <dir> <repo>@<rev>` (same repo as the existing directive; when
+`<rev>` is omitted the repo is left unpinned so VENDOR resolves HEAD as usual)
+and runs the same regeneration/rebase logic as `eval --replace`. The series
+file and patch files are updated when `pop` exports them, not by this command.
+As with `[VENDOR]`, HEAD is resolved from the vendor cache; pass a revision
+that is not cached yet to refresh the cache from upstream.
+If multiple `[VENDOR] <dir>` directives exist in the chain, the command errors
+and asks you to use `eval --replace <rev>` explicitly.
+
 `vendor` and `exec` are convenience forms equivalent to `eval '[VENDOR] ...'`
 and `eval '[EXEC] ...'`. All single-step commands exit non-zero on error.
 
-`--series` defaults to `<repo>/patches/series`.
+`--series` defaults to `<repo>/patches/series`; only `pop` creates it.
 
 Every intermediate commit created by `apply`/`eval`/`vendor`/`exec` carries a
 `Jjpatch-Workspace: <workspace-name>` trailer in its description, binding it to
@@ -81,8 +139,10 @@ description-only (first-line `[VENDOR]`/`[EXEC]`/`[PATCH]`) pipeline commits.
 
 Each `apply`, `pop`, `eval`, `vendor`, and `exec` command stages its
 working-copy snapshot, pipeline commits, and final view update in a single jj
-transaction and commits exactly one jj operation. `jj undo` and `jj op restore`
-therefore undo or restore the whole command. While a command runs, jjpatch
+transaction and commits exactly one jj operation (an `eval --replace` that
+records EXEC conflicts also commits exactly one operation, then exits
+non-zero). `jj undo` and `jj op restore` therefore undo or restore the whole
+command. While a command runs, jjpatch
 holds the workspace working-copy lock, so `[EXEC]` commands must not invoke
 `jj` or `jjpatch` on the same workspace. In a colocated Git repository the
 Git HEAD/index reset and ref export are performed in the same operation too,
@@ -191,7 +251,8 @@ Requires Rust 1.100.1 (see `rust-toolchain.toml`):
 cargo build --release --locked
 ```
 
-`tests/smoke.sh` exercises apply/pop/re-apply, eval, vendor caching, patch
-conflicts, rollback, single-operation records, workspace markers, and `clean`.
+`tests/smoke.sh` exercises apply/pop/re-apply, eval and eval --replace,
+vendor-rebase, vendor caching, patch conflicts, rollback, single-operation
+records, workspace markers, `clean`, and EXEC-failure conflicts.
 It uses `jj` and `git` only to set up test repositories and inspect the
 result, not to run `jjpatch`.

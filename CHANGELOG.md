@@ -4,6 +4,32 @@
 
 ### Added
 
+- `--series` is now a global option (`jjpatch --series <path> <command>`); it
+  still works after `apply`/`pop`/`status`/`eval` for compatibility. Only
+  `pop` creates the series file; `apply`, `status`, and `eval` when actively
+  handling `[PATCH]` require it to exist.
+- `eval` accepts `--replace <rev>` (and no arguments as shorthand for
+  `--replace @-`): keeps the target pipeline commit's change id, resets its
+  tree to its parent, and regenerates it from the given directive or the
+  existing one. Descendants are updated in the same operation: `[VENDOR]`
+  re-vendors, `[EXEC]` re-executes, `[PATCH]` is only three-way rebased, and
+  `@` is rebased with jj's three-way merge.
+- EXEC failures during `eval --replace` are recorded as a jj conflict instead
+  of rolling back: the commit tree merges the old result with the failed
+  partial output and a `.jjpatch/exec-failed-<step>` file carrying stderr,
+  and the description gains a `Jjpatch-Failed: exec <status>` trailer. The
+  state is committed as one operation with a non-zero exit code; rerunning
+  `eval --replace` clears the conflict on success. After the first conflict,
+  remaining commits are only three-way rebased.
+- New `jjpatch vendor-rebase <dir> [<rev>]` command: finds the unique
+  `[VENDOR] <dir>` pipeline commit in the current workspace chain and replaces
+  it with the same repo at the given revision (or an unpinned HEAD when
+  omitted), using the `eval --replace` regeneration and descendant rules.
+- An explicitly replaced `[PATCH]` (and `eval` of a `[PATCH]`) uses the same
+  strict patch application as `apply`, resolving the patch path relative to
+  the series file directory and requiring `--series` (or the default series
+  file) to exist.
+
 - Intermediate commits now carry a `Jjpatch-Workspace: <name>` description
   trailer binding them to the workspace that created them. `jj log` still
   shows the directive as the first line, and `pop` strips the marker when
